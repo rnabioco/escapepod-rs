@@ -280,6 +280,39 @@ const KEY_BYTES: [u8; 256] = {
     t
 };
 
+/// Data bytes the key stream of `n` values declares (`keys.len() == ceil(n/4)`).
+/// The reference is a `KEY_BYTES` lookup per key byte (`svb_zd_data_len_ref`);
+/// this sums eight key bytes at a time with SWAR adds, which is what keeps the
+/// length check from costing a third of the decode.
+fn svb_zd_data_len(keys: &[u8], n: usize) -> usize {
+    let full = n / 4;
+    let (whole, tail) = keys.split_at(full);
+    const M2: u64 = 0x3333_3333_3333_3333;
+    const M4: u64 = 0x0f0f_0f0f_0f0f_0f0f;
+    let (words, rest) = whole.as_chunks::<8>();
+    let mut total = 4 * full;
+    for w in words {
+        let x = u64::from_le_bytes(*w);
+        // Per nibble: sum of its two 2-bit codes (0..=6).
+        let s = (x & M2) + ((x >> 2) & M2);
+        // Per byte: sum of its four codes (0..=12).
+        let b = (s & M4) + ((s >> 4) & M4);
+        // Horizontal byte sum (at most 96, so no carry crosses a byte).
+        total += (b.wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+    }
+    for &k in rest {
+        total += KEY_BYTES[k as usize] as usize - 4;
+    }
+    if let Some(&k) = tail.first() {
+        // Partial final key byte: only the low `n % 4` codes are values.
+        let m = n % 4;
+        let k = k & ((1u16 << (2 * m)) - 1) as u8;
+        // The masked-off codes read as 0 and would count 1 byte each.
+        total += KEY_BYTES[k as usize] as usize - (4 - m);
+    }
+    total
+}
+
 /// Encode `s` as svb-zd (`[u32 n][keys][data]`), appending to `out`.
 pub fn svb_zd_encode(s: &[i16], out: &mut Vec<u8>) -> Result<()> {
     let n = u32::try_from(s.len()).map_err(|_| codec_err("signal longer than u32::MAX samples"))?;
@@ -313,19 +346,7 @@ pub fn svb_zd_decode(data: &[u8], out: &mut Vec<i16>) -> Result<()> {
             payload.len()
         )));
     }
-    let (key_bytes, _) = payload.split_at(keys);
-    let mut data_len = 0usize;
-    for (i, &k) in key_bytes.iter().enumerate() {
-        let k = if (i + 1) * 4 > n {
-            // Partial final key byte: only the low `n % 4` codes are values.
-            k & ((1u16 << (2 * (n - i * 4))) - 1) as u8
-        } else {
-            k
-        };
-        // A masked-off code reads as 0 and would count 1 byte; subtract it.
-        let pad = ((i + 1) * 4).saturating_sub(n);
-        data_len += KEY_BYTES[k as usize] as usize - pad;
-    }
+    let data_len = svb_zd_data_len(&payload[..keys], n);
     if keys + data_len != payload.len() {
         return Err(codec_err(format!(
             "svb-zd payload length {} disagrees with its key stream ({} expected)",
@@ -334,7 +355,10 @@ pub fn svb_zd_decode(data: &[u8], out: &mut Vec<i16>) -> Result<()> {
         )));
     }
     out.reserve(n);
-    svb::decode_svbzd_into(payload, n, out).map_err(|e| {
+    // The fused decoder (one SIMD pass: key decode, inverse zigzag, prefix
+    // sum) rather than `decode_svbzd_into`'s three passes and its `Vec<u32>`
+    // of codes; identical output (`svb_zd_fused_matches_three_pass`).
+    svb::decode_svbzd_fused_into(payload, n, out).map_err(|e| {
         out.clear();
         codec_err(format!("svb-zd: {e}"))
     })
@@ -353,8 +377,95 @@ pub fn ex_zd_encode(s: &[i16], out: &mut Vec<u8>) -> Result<()> {
             "ex-zd cannot encode an empty signal (slow5lib cannot decode it); use svb-zd or none",
         ));
     }
-    svb::encode_exzd_into(s, out);
+    EXZD_ENC.with(|cell| ex_zd_encode_with(s, &mut cell.borrow_mut(), out));
     Ok(())
+}
+
+/// Reusable buffers for the ex-zd encoder.
+#[derive(Default)]
+struct ExZdEncodeScratch {
+    zd: Vec<u16>,
+    pos: Vec<u32>,
+    gaps: Vec<u32>,
+    val: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
+thread_local! {
+    static EXZD_ENC: RefCell<ExZdEncodeScratch> = RefCell::new(ExZdEncodeScratch::default());
+}
+
+/// Zigzag an `i16` delta into the `u16` domain.
+#[inline(always)]
+fn zigzag16(d: i16) -> u16 {
+    ((d as u16) << 1) ^ ((d >> 15) as u16)
+}
+
+/// ex-zd v0 of a non-empty `s`, appended to `out`; byte-identical to
+/// `svb::encode_exzd_into` (`ex_zd_encode_matches_svb`). That one runs the
+/// pipeline as separate passes, each into a fresh `Vec`, and pushes literals
+/// a byte at a time; here the shift, delta and zigzag are one vectorisable
+/// pass into a reused buffer and literal runs are narrowed in bulk.
+fn ex_zd_encode_with(s: &[i16], sc: &mut ExZdEncodeScratch, out: &mut Vec<u8>) {
+    // qts: the largest q <= EXZD_MAX_Q leaving every sample's low q bits zero
+    // (all-zero input: the maximum).
+    let or = s.iter().fold(0u16, |a, &x| a | x as u16);
+    let q = or.trailing_zeros().min(u32::from(EXZD_MAX_Q)) as u8;
+
+    // Zigzag deltas of the shifted samples, from an initial 0.
+    sc.zd.clear();
+    sc.zd.reserve(s.len());
+    sc.zd.push(zigzag16(s[0] >> q));
+    sc.zd.extend(
+        s[1..]
+            .iter()
+            .zip(s)
+            .map(|(&b, &a)| zigzag16((b >> q).wrapping_sub(a >> q))),
+    );
+
+    out.reserve(EXZD_HEAD + 2 + 4 + s.len());
+    out.push(0); // frame version
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.push(q);
+    out.extend_from_slice(&sc.zd[0].to_le_bytes());
+
+    // Patched coding of zd[1..]: values above a byte are exceptions, stored
+    // as position gaps and `value - 256`, each stream U32Classic-coded.
+    let rest = &sc.zd[1..];
+    sc.pos.clear();
+    sc.val.clear();
+    for (i, &v) in rest.iter().enumerate() {
+        if v > 255 {
+            sc.pos.push(i as u32);
+            sc.val.push(u32::from(v - 256));
+        }
+    }
+    out.extend_from_slice(&(sc.pos.len() as u32).to_le_bytes());
+    match sc.pos.len() {
+        0 => {}
+        1 => {
+            out.extend_from_slice(&sc.pos[0].to_le_bytes());
+            out.extend_from_slice(&sc.val[0].to_le_bytes());
+        }
+        _ => {
+            sc.gaps.clear();
+            sc.gaps.push(sc.pos[0]);
+            sc.gaps.extend(sc.pos.windows(2).map(|w| w[1] - w[0] - 1));
+            for stream in [&sc.gaps, &sc.val] {
+                sc.bytes.clear();
+                svb::u32::U32Classic.encode_into(stream, &mut sc.bytes);
+                out.extend_from_slice(&(sc.bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(&sc.bytes);
+            }
+        }
+    }
+    // Literals: every value that fits a byte, in order.
+    let mut start = 0;
+    for &p in &sc.pos {
+        out.extend(rest[start..p as usize].iter().map(|&v| v as u8));
+        start = p as usize + 1;
+    }
+    out.extend(rest[start..].iter().map(|&v| v as u8));
 }
 
 /// Reusable decoder state for [`ex_zd_decode`]; keeps `svb` out of the public API.
@@ -534,6 +645,104 @@ mod tests {
                 ex_zd_encode(&s, &mut enc).unwrap();
                 ex_zd_decode(&enc, &mut scratch, &mut dec).unwrap();
                 assert_eq!(dec, s, "{name} len {len}");
+            }
+        }
+    }
+
+    /// The per-byte lookup `svb_zd_data_len` replaced.
+    fn svb_zd_data_len_ref(keys: &[u8], n: usize) -> usize {
+        let mut data_len = 0usize;
+        for (i, &k) in keys.iter().enumerate() {
+            let k = if (i + 1) * 4 > n {
+                k & ((1u16 << (2 * (n - i * 4))) - 1) as u8
+            } else {
+                k
+            };
+            let pad = ((i + 1) * 4).saturating_sub(n);
+            data_len += KEY_BYTES[k as usize] as usize - pad;
+        }
+        data_len
+    }
+
+    #[test]
+    fn svb_zd_data_len_matches_reference() {
+        let mut rng = StdRng::seed_from_u64(0xda7a);
+        for n in (0..200usize).chain([1023, 1024, 1025, 4097, 100_003]) {
+            for fill in [None, Some(0u8), Some(0xff), Some(0x55), Some(0xaa)] {
+                let keys: Vec<u8> = (0..n.div_ceil(4))
+                    .map(|_| fill.unwrap_or_else(|| rng.random()))
+                    .collect();
+                assert_eq!(
+                    svb_zd_data_len(&keys, n),
+                    svb_zd_data_len_ref(&keys, n),
+                    "n {n} fill {fill:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ex_zd_encode_matches_svb() {
+        let mut rng = StdRng::seed_from_u64(0xe2c0);
+        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+        let mut check = |s: &[i16], what: &str| {
+            ours.clear();
+            theirs.clear();
+            ex_zd_encode(s, &mut ours).unwrap();
+            svb::encode_exzd_into(s, &mut theirs);
+            assert_eq!(ours, theirs, "{what} len {}", s.len());
+        };
+        for len in LENGTHS.into_iter().filter(|&l| l > 0) {
+            for (name, s) in shapes(&mut rng, len) {
+                check(&s, &name);
+            }
+            // Exceptions at every density, and q > 0 with exceptions.
+            for (rate, shift) in [(1u32, 0u32), (10, 0), (50, 0), (95, 0), (10, 3), (50, 5)] {
+                let mut x = 0i16;
+                let s: Vec<i16> = (0..len)
+                    .map(|_| {
+                        let step = if rng.random_range(0..100) < rate {
+                            rng.random_range(-20_000i16..=20_000)
+                        } else {
+                            rng.random_range(-60i16..=60)
+                        };
+                        x = x.wrapping_add(step);
+                        (x >> shift) << shift
+                    })
+                    .collect();
+                check(&s, &format!("spiky {rate}% q{shift}"));
+            }
+            check(&vec![0; len], "zeros");
+        }
+    }
+
+    /// Payloads with arbitrary keys and data bytes, so codes of every width
+    /// (including deltas no encoder writes) reach both decoders.
+    #[test]
+    fn svb_zd_fused_matches_three_pass() {
+        let mut rng = StdRng::seed_from_u64(0xf05e);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for n in (0..300usize).chain([4095, 4096, 4097, 65_537]) {
+            for _ in 0..4 {
+                let keys: Vec<u8> = (0..n.div_ceil(4)).map(|_| rng.random()).collect();
+                let data_len = svb_zd_data_len(&keys, n);
+                let mut payload = keys;
+                payload.extend((0..data_len).map(|_| rng.random::<u8>()));
+                a.clear();
+                b.clear();
+                svb::decode_svbzd_into(&payload, n, &mut a).unwrap();
+                svb::decode_svbzd_fused_into(&payload, n, &mut b).unwrap();
+                assert_eq!(a, b, "n {n}");
+            }
+        }
+        // And real encoder output.
+        for len in LENGTHS {
+            for (name, s) in shapes(&mut rng, len) {
+                let mut enc = Vec::new();
+                svb::encode_svbzd_into(&s, &mut enc);
+                b.clear();
+                svb::decode_svbzd_fused_into(&enc, len, &mut b).unwrap();
+                assert_eq!(b, s, "{name} len {len}");
             }
         }
     }

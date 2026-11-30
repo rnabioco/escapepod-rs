@@ -114,9 +114,17 @@ pub fn encode_body(
     match sc {
         SignalCompression::None => {
             out.extend_from_slice(&(r.signal.len() as u64).to_le_bytes());
-            out.reserve(r.signal.len() * 2);
-            for s in &r.signal {
-                out.extend_from_slice(&s.to_le_bytes());
+            // Sized once and filled in place: a per-sample `extend_from_slice`
+            // re-checks capacity every two bytes and does not vectorise.
+            let start = out.len();
+            out.resize(start + r.signal.len() * 2, 0);
+            for (d, s) in out[start..]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(&r.signal)
+            {
+                *d = s.to_le_bytes();
             }
         }
         SignalCompression::SvbZd | SignalCompression::ExZd => {

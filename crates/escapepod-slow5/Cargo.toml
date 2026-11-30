@@ -15,6 +15,7 @@ chrono = { workspace = true }
 escapepod-pod5 = { workspace = true }
 # zlib-rs: pure-Rust zlib backend, already in Cargo.lock.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+memchr = "2"
 rayon = { workspace = true }
 svb = { workspace = true }
 thiserror = { workspace = true }
@@ -23,5 +24,11 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 arrow = { workspace = true }
+criterion = "0.8.2"
 rand = "0.10"
 tempfile = "3"
+tracing-subscriber = { workspace = true }
+
+[[bench]]
+harness = false
+name = "slow5_hot_paths"

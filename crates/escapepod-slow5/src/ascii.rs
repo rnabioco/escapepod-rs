@@ -213,6 +213,132 @@ fn num<T: std::str::FromStr>(b: &[u8], what: &str) -> std::result::Result<T, Str
         .map_err(|_| format!("bad {what} {:?}", String::from_utf8_lossy(b)))
 }
 
+/// Append `v` in decimal, as `Display` would.
+#[cfg(test)]
+fn push_i16(out: &mut Vec<u8>, v: i16) {
+    let mut buf = [0u8; 7];
+    let n = put_i16(&mut buf, 0, v);
+    out.extend_from_slice(&buf[..n]);
+}
+
+/// `"00".."99"`, two bytes per entry.
+const DIGIT_PAIRS: [u8; 200] = {
+    let mut t = [0u8; 200];
+    let mut i = 0;
+    while i < 100 {
+        t[2 * i] = b'0' + (i / 10) as u8;
+        t[2 * i + 1] = b'0' + (i % 10) as u8;
+        i += 1;
+    }
+    t
+};
+
+/// Write `v` in decimal at `buf[p..]` (at most 6 bytes) and return the new end.
+#[inline(always)]
+fn put_i16(buf: &mut [u8], mut p: usize, v: i16) -> usize {
+    if v < 0 {
+        buf[p] = b'-';
+        p += 1;
+    }
+    let u = u32::from(v.unsigned_abs());
+    let n = match u {
+        0..=9 => 1,
+        10..=99 => 2,
+        100..=999 => 3,
+        1000..=9999 => 4,
+        _ => 5,
+    };
+    let end = p + n;
+    let (mut u, mut i) = (u, end);
+    while u >= 100 {
+        let r = (u % 100) as usize;
+        u /= 100;
+        i -= 2;
+        buf[i..i + 2].copy_from_slice(&DIGIT_PAIRS[2 * r..2 * r + 2]);
+    }
+    if u >= 10 {
+        i -= 2;
+        buf[i..i + 2].copy_from_slice(&DIGIT_PAIRS[2 * u as usize..2 * u as usize + 2]);
+    } else {
+        buf[i - 1] = b'0' + u as u8;
+    }
+    end
+}
+
+/// Append the signal as comma-separated decimals, as `Display` would write
+/// each sample. Samples are formatted into a stack block and appended a block
+/// at a time.
+fn push_signal(out: &mut Vec<u8>, signal: &[i16]) {
+    const BLOCK: usize = 256;
+    let mut buf = [0u8; BLOCK * 7];
+    out.reserve(signal.len() * 7);
+    for (bi, block) in signal.chunks(BLOCK).enumerate() {
+        let mut p = 0;
+        for (i, &s) in block.iter().enumerate() {
+            if bi > 0 || i > 0 {
+                buf[p] = b',';
+                p += 1;
+            }
+            p = put_i16(&mut buf, p, s);
+        }
+        out.extend_from_slice(&buf[..p]);
+    }
+}
+
+/// Parse a comma-separated signal field (non-empty) into `out`, one pass.
+/// Each token is exactly what [`parse_i16`] accepts.
+fn parse_signal(field: &[u8], out: &mut Vec<i16>) -> std::result::Result<(), String> {
+    let bad = |start: usize| {
+        let end = memchr::memchr(b',', &field[start..]).map_or(field.len(), |e| start + e);
+        // The same message `num` gives for this token.
+        let tok = &field[start..end];
+        num::<i16>(tok, "signal sample")
+            .err()
+            .unwrap_or_else(|| format!("bad signal sample {:?}", String::from_utf8_lossy(tok)))
+    };
+    let mut i = 0;
+    loop {
+        let start = i;
+        let neg = match field.get(i) {
+            Some(b'-') => {
+                i += 1;
+                true
+            }
+            Some(b'+') => {
+                i += 1;
+                false
+            }
+            _ => false,
+        };
+        let digits = i;
+        let mut acc: u32 = 0;
+        while let Some(&c) = field.get(i) {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                break;
+            }
+            acc = acc * 10 + u32::from(d);
+            if acc > 32768 {
+                return Err(bad(start));
+            }
+            i += 1;
+        }
+        if i == digits || (!neg && acc > 32767) {
+            return Err(bad(start));
+        }
+        out.push(if neg {
+            (-(acc as i32)) as i16
+        } else {
+            acc as i16
+        });
+        match field.get(i) {
+            None => return Ok(()),
+            Some(b',') => i += 1,
+            Some(_) => return Err(bad(start)),
+        }
+    }
+}
+
 fn parse_f64(b: &[u8], what: &str) -> std::result::Result<f64, String> {
     if b == b"." {
         Ok(f64::NAN)
@@ -226,7 +352,13 @@ fn parse_inner(
     h: &Slow5Header,
     read_id_out: &mut Option<String>,
 ) -> std::result::Result<Slow5Record, String> {
-    let fields: Vec<&[u8]> = line.split(|&c| c == b'\t').collect();
+    let mut fields: Vec<&[u8]> = Vec::with_capacity(8 + h.aux.len());
+    let mut start = 0;
+    for tab in memchr::memchr_iter(b'\t', line) {
+        fields.push(&line[start..tab]);
+        start = tab + 1;
+    }
+    fields.push(&line[start..]);
     let want = 8 + h.aux.len();
     if fields.len() != want {
         return Err(format!("{} fields, expected {want}", fields.len()));
@@ -250,9 +382,10 @@ fn parse_inner(
     let len: u64 = num(fields[6], "signal length")?;
     let mut signal = Vec::new();
     if !fields[7].is_empty() {
-        for s in fields[7].split(|&c| c == b',') {
-            signal.push(num::<i16>(s, "signal sample")?);
-        }
+        // Every sample takes at least one digit and a comma, so the field
+        // bounds the reservation whatever `len` claims.
+        signal.reserve((len as usize).min(fields[7].len() / 2 + 1));
+        parse_signal(fields[7], &mut signal)?;
     }
     if signal.len() as u64 != len {
         return Err(format!(
@@ -414,12 +547,7 @@ fn format_inner(r: &Slow5Record, h: &Slow5Header, out: &mut Vec<u8>) -> Result<(
         put_f64(r, out, v, what)?;
     }
     write!(out, "\t{}\t", r.signal.len()).expect("write to Vec");
-    for (i, s) in r.signal.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        write!(out, "{s}").expect("write to Vec");
-    }
+    push_signal(out, &r.signal);
     for (f, v) in h.aux.iter().zip(&r.aux) {
         out.push(b'\t');
         format_aux(r, &f.name, &f.ty, v, out)?;
@@ -957,6 +1085,117 @@ mod tests {
         assert_eq!(r.offset, -12.5);
         assert_eq!(r.range, 1479.1);
         assert_eq!(r.signal, vec![5, -6]);
+    }
+
+    /// The pre-optimisation parse: split on commas, `str::parse` each token.
+    fn parse_signal_ref(field: &[u8]) -> std::result::Result<Vec<i16>, String> {
+        field
+            .split(|&c| c == b',')
+            .map(|s| num::<i16>(s, "signal sample"))
+            .collect()
+    }
+
+    #[test]
+    fn parse_signal_matches_std() {
+        let mut cases: Vec<Vec<u8>> = [
+            "",
+            "+",
+            "-",
+            "--1",
+            "+-1",
+            "-+1",
+            "1-",
+            " 1",
+            "1 ",
+            "0",
+            "-0",
+            "+0",
+            "00",
+            "-00",
+            "007",
+            "+007",
+            "-0032768",
+            "32767",
+            "32768",
+            "-32768",
+            "-32769",
+            "99999",
+            "100000",
+            "000000000000000000032767",
+            "1e3",
+            "1.0",
+            "0x10",
+            "\u{661}",
+            "\u{0}",
+            ",",
+            "1,",
+            ",1",
+            "1,,2",
+            "1,2",
+            "-32768,32767,0",
+            "1,x,3",
+            "1,99999",
+            "5,-6",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        for v in i16::MIN..=i16::MAX {
+            cases.push(v.to_string().into_bytes());
+            cases.push(format!("+{v}").into_bytes());
+        }
+        for v in [32768i32, 40000, 65535, 65536, -32769, -40000, -65536] {
+            cases.push(v.to_string().into_bytes());
+        }
+        // Every 1- and 2-byte string, and random strings over the characters
+        // that matter, commas included.
+        for a in 0..=255u8 {
+            cases.push(vec![a]);
+            for b in 0..=255u8 {
+                cases.push(vec![a, b]);
+            }
+        }
+        let alphabet = b"0123456789+-,,. x";
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..300_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let len = (s % 14) as usize;
+            let mut t = s;
+            cases.push(
+                (0..len)
+                    .map(|_| {
+                        t = t.rotate_left(5) ^ 0x5bd1_e995;
+                        alphabet[(t % alphabet.len() as u64) as usize]
+                    })
+                    .collect(),
+            );
+        }
+        let mut got = Vec::new();
+        for c in cases.iter().filter(|c| !c.is_empty()) {
+            got.clear();
+            let res = parse_signal(c, &mut got).map(|()| got.clone());
+            assert_eq!(res, parse_signal_ref(c), "{:?}", String::from_utf8_lossy(c));
+        }
+    }
+
+    #[test]
+    fn push_i16_matches_display() {
+        let mut out = Vec::new();
+        for v in i16::MIN..=i16::MAX {
+            out.clear();
+            push_i16(&mut out, v);
+            assert_eq!(out, v.to_string().as_bytes());
+        }
+        // Across block boundaries.
+        let all: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+        for n in [0, 1, 255, 256, 257, 513, all.len()] {
+            out.clear();
+            push_signal(&mut out, &all[..n]);
+            let want: Vec<String> = all[..n].iter().map(i16::to_string).collect();
+            assert_eq!(out, want.join(",").as_bytes(), "n {n}");
+        }
     }
 
     #[test]

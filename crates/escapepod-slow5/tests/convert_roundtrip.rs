@@ -341,6 +341,45 @@ fn pod5_slow5_pod5_is_lossless() {
     check_pod5(&back, &runs, &expected);
 }
 
+/// Enough reads that one window's signal is fetched as many parallel slices,
+/// from a POD5 with no sidecar, so the reader's lazy signal-footer parse is
+/// first reached from the fan-out (it once deadlocked there).
+#[test]
+fn many_reads_fetch_in_parallel_slices() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = StdRng::seed_from_u64(7);
+    let ra = run("acqA", (-4096, 4095), 4000, "a");
+    let cases: Vec<Case> = (0..2000u32)
+        .map(|n| {
+            let sig = walk(&mut rng, 20 + (n as usize % 300));
+            Case {
+                read: read(
+                    &mut rng,
+                    n + 1,
+                    0,
+                    "rna004",
+                    EndReason::SignalPositive,
+                    &sig,
+                ),
+                signal: sig,
+                acq: "acqA".into(),
+            }
+        })
+        .collect();
+    let pod5 = dir.path().join("many.pod5");
+    write_pod5(&pod5, std::slice::from_ref(&ra), &cases);
+    let blow5 = dir.path().join("many.blow5");
+    let o = ConvertOptions {
+        record: RecordCompression::Zstd,
+        ..Default::default()
+    };
+    let rep = pod5_to_slow5(&[pod5], &blow5, &o, &no_progress).unwrap();
+    assert_eq!(rep.reads_written, cases.len() as u64);
+    let back = dir.path().join("back.pod5");
+    slow5_to_pod5(&[blow5], &back, &o, &no_progress).unwrap();
+    check_pod5(&back, &[ra], &cases.iter().collect::<Vec<_>>());
+}
+
 #[test]
 fn run_info_table_order_matches_dictionary() {
     let dir = tempfile::tempdir().unwrap();
