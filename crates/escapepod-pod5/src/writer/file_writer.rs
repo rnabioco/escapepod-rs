@@ -299,6 +299,32 @@ impl Writer {
         Ok(index)
     }
 
+    /// Replace the run info at `index` in place.
+    ///
+    /// For callers that register run infos up front, so the table order equals
+    /// the reads table's dictionary order, and learn the final values (ADC
+    /// range, sample rate) only once reads arrive. The `acquisition_id` is the
+    /// dictionary key reads refer to, so it must not change.
+    pub fn replace_run_info(&mut self, index: u32, info: RunInfoData) -> Result<()> {
+        if self.finalized {
+            return Err(Error::WriterFinalized);
+        }
+        let count = self.run_infos.len();
+        let slot = self.run_infos.get_mut(index as usize).ok_or_else(|| {
+            Error::InvalidState(format!(
+                "run info index {index} out of range ({count} registered)"
+            ))
+        })?;
+        if slot.acquisition_id != info.acquisition_id {
+            return Err(Error::InvalidState(format!(
+                "replace_run_info cannot change acquisition_id ({:?} -> {:?})",
+                slot.acquisition_id, info.acquisition_id
+            )));
+        }
+        *slot = info;
+        Ok(())
+    }
+
     /// Get the index for a pore type.
     /// In predefined mode, returns error if value not found.
     /// In dynamic mode, adds new values as needed.
@@ -1537,6 +1563,43 @@ mod tests {
             assert!(reads.iter().any(|r| &r.read_id == original_id));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn replace_run_info_keeps_acquisition_id() -> Result<()> {
+        let temp = NamedTempFile::new().unwrap();
+        let mut writer = Writer::create(temp.path(), WriterOptions::default())?;
+        let idx = writer.add_run_info(create_test_run_info("acq_a"))?;
+        let mut changed = create_test_run_info("acq_a");
+        changed.adc_min = -4096;
+        changed.adc_max = 4095;
+        changed.sample_rate = 5000;
+        writer.replace_run_info(idx, changed)?;
+
+        // A different acquisition_id or an unknown index is refused.
+        assert!(
+            writer
+                .replace_run_info(idx, create_test_run_info("acq_b"))
+                .is_err()
+        );
+        assert!(
+            writer
+                .replace_run_info(7, create_test_run_info("acq_a"))
+                .is_err()
+        );
+
+        writer.add_read(create_test_read(idx, 1, 10), &[1; 10])?;
+        writer.finish()?;
+
+        let reader = Reader::open(temp.path())?;
+        let ri = &reader.run_infos()[0];
+        assert_eq!(ri.acquisition_id, "acq_a");
+        assert_eq!(
+            (ri.adc_min, ri.adc_max, ri.sample_rate),
+            (-4096, 4095, 5000)
+        );
+        assert_eq!(reader.collect_all_reads()?[0].run_info_index, 0);
         Ok(())
     }
 

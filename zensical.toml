@@ -53,6 +53,7 @@ nav = [
     { "Container Structure" = "format/container.md" },
     { "Signal Compression" = "format/compression.md" },
     { "The .p5s Sidecar" = "format/sidecar.md" },
+    { "SLOW5 / BLOW5" = "format/slow5.md" },
     { "Segmentation Algorithms" = "format/segmentation.md" },
   ] },
 ]

@@ -133,7 +133,7 @@ fn write_padding_to_align8<W: Write>(file: &mut W, pos: usize) -> Result<usize> 
 /// Each input slice is the run-info table of a single source file. We borrow
 /// rather than own to avoid deep-cloning every `RunInfoData` (which carries
 /// two `HashMap<String,String>` plus 13 Strings).
-pub(crate) fn deduplicate_run_infos(
+pub fn deduplicate_run_infos(
     per_file_run_infos: &[&[RunInfoData]],
 ) -> (Vec<RunInfoData>, HashMap<String, u32>) {
     let mut run_info_map: HashMap<String, u32> = HashMap::new();

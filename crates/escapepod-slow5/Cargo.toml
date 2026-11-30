@@ -11,14 +11,17 @@ keywords = ["bioinformatics", "nanopore", "slow5", "blow5"]
 categories = ["science"]
 
 [dependencies]
+chrono = { workspace = true }
 escapepod-pod5 = { workspace = true }
 # zlib-rs: pure-Rust zlib backend, already in Cargo.lock.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+rayon = { workspace = true }
 svb = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+arrow = { workspace = true }
 rand = "0.10"
 tempfile = "3"
