@@ -55,7 +55,7 @@ pub struct ConvertOptions {
 impl Default for ConvertOptions {
     fn default() -> Self {
         Self {
-            record: RecordCompression::Zlib,
+            record: RecordCompression::Zstd,
             signal: SignalCompression::SvbZd,
             index: false,
             durability: Durability::default(),

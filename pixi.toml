@@ -89,7 +89,7 @@ typecheck-python = { cmd = "ty check tests/python crates/escapepod-python/escape
 
 # SLOW5/BLOW5 interop: the tools the fixtures are generated with and the
 # readers the compat suite checks our output against. No solve-group, so the
-# default lock is untouched. pyslow5 1.5.0 is built WITHOUT zstd.
+# default lock is untouched. slow5tools 1.5.0 is built WITHOUT zstd; pyslow5 1.5.0 reads it.
 [feature.slow5-compat.dependencies]
 slow5tools = "1.5.*"
 pyslow5 = "1.5.*"

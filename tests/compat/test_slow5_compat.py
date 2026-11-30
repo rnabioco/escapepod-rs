@@ -7,11 +7,13 @@ Converts the tracked trna_reads.pod5 to every codec combination (all with
   * `slow5tools quickcheck`, `index` and `view` succeed;
   * the slow5tools .idx bytes equal ours;
   * the `view` signal equals the pod5-python values;
-  * zlib/none outputs only (pyslow5 has no zstd): pyslow5 `seq_reads(aux='all')`
-    signal and fields equal the pod5-python values;
+  * zlib/none outputs: pyslow5 `seq_reads(aux='all')` signal and fields equal
+    the pod5-python values;
   * `blue-crab s2p` of the zlib+svb-zd file gives a POD5 equal to the original;
-  * zstd outputs: recorded whether pyslow5 can read them (the plan expected
-    it not to; see the comment in the code); if it can, signals must match.
+  * zstd outputs (the `escpod convert` default): the slow5tools checks are
+    skipped when slow5tools is built without zstd (the bioconda 1.5.0 is);
+    pyslow5 must read them and its signals must equal the pod5-python values;
+  * a run with no -c/-s is byte-identical to an explicit `-c zstd -s svb-zd`.
 
 Usage:
     cargo build --release
@@ -98,7 +100,10 @@ def main():
                 zstd = rc == "zstd"
                 r = run(S5T, "quickcheck", out, ok=False)
                 if zstd and r.returncode != 0 and "zstd" in (r.stderr + r.stdout):
-                    print("  skip slow5tools checks: slow5tools built without zstd")
+                    print(
+                        "  skip slow5tools checks: slow5tools built without zstd "
+                        "(set S5T_ZSTD to a zstd-capable build to run them)"
+                    )
                 else:
                     check(r.returncode == 0, "slow5tools quickcheck")
                     ref = tmp / ("ref_" + name)
@@ -121,22 +126,20 @@ def main():
                     check(n == len(exp), f"view yields {n} reads")
 
             if rc == "zstd":
-                # The plan expected pyslow5 to refuse zstd files (documenting
-                # that zstd is opt-in). pyslow5 1.5.0 as resolved in this env
-                # (the PyPI wheel replaces the conda build) *does* read them,
-                # so this is recorded, and when it reads, it must read right.
+                # Default output codec. This env's pyslow5 reads zstd; older
+                # bioconda builds do not, so a failure here is a real failure
+                # of the env, not of escpod.
                 try:
                     s5 = pyslow5.Open(str(out), "r")
                     reads = list(s5.seq_reads())
                     s5.close()
                 except Exception as e:
-                    print(f"  info pyslow5 cannot read zstd: {e}")
+                    check(False, f"pyslow5 reads zstd output: {e}")
                     continue
-                print(f"  info pyslow5 {pyslow5.__version__ if hasattr(pyslow5, '__version__') else ''} reads zstd ({len(reads)} reads)")
                 check(
-                    all(np.array_equal(r["signal"], sig[r["read_id"]]) for r in reads)
-                    and len(reads) == len(exp),
-                    "pyslow5 zstd signal equals pod5-python values",
+                    len(reads) == len(exp)
+                    and all(np.array_equal(r["signal"], sig[r["read_id"]]) for r in reads),
+                    f"pyslow5 zstd signal equals pod5-python values ({len(reads)} reads)",
                 )
                 continue
 
@@ -177,6 +180,13 @@ def main():
                     if not ok:
                         check(False, f"blue-crab s2p read {k}")
                 check(True, "blue-crab s2p reads compared")
+        print("== default codecs")
+        dflt = tmp / "default.blow5"
+        run(ESCPOD, "convert", SRC, "-o", dflt)
+        check(
+            dflt.read_bytes() == (tmp / "zstd_svb-zd.blow5").read_bytes(),
+            "no -c/-s is byte-identical to -c zstd -s svb-zd",
+        )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

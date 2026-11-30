@@ -26,7 +26,7 @@ SLOW5 inputs.
 | Option | Description |
 |--------|-------------|
 | `-o, --output <FILE>` | Output file (required) |
-| `-c, --record-compression <none\|zlib\|zstd>` | Record compression, `.blow5` output only (default `zlib`) |
+| `-c, --record-compression <none\|zlib\|zstd>` | Record compression, `.blow5` output only (default `zstd`) |
 | `-s, --signal-compression <none\|svb-zd\|ex-zd>` | Signal compression, `.blow5` output only (default `svb-zd`) |
 | `--index` | Also write `<OUTPUT>.idx` (`.blow5` / `.slow5` output only) |
 | `-t, --threads <N>` | Number of threads (default: 16, capped at available CPUs) |
@@ -39,8 +39,10 @@ SLOW5 inputs.
   warnings with counts. Both are logged to stderr; nothing is written to stdout.
 - Output is staged and renamed, so a failed run leaves no partial file. Errors
   name the input file and the read ID or byte offset.
-- The defaults (zlib + svb-zd) are what slow5tools writes and what pyslow5 and
-  tools built on it read. zstd is opt-in.
+- The defaults are zstd + svb-zd. Some readers lack zstd: as observed, the
+  bioconda slow5tools 1.5.0 in this repo's pixi env is built without it and
+  refuses these files (the pyslow5 1.5.0 in the same env reads them; other
+  pyslow5 builds were not tested). Pass `-c zlib` (slow5tools' own default) for output every tool reads.
 - A progress bar counts reads (POD5 input) or input bytes (SLOW5 input).
 
 ## Examples

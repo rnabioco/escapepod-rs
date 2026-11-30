@@ -35,8 +35,11 @@ The body is consumed exactly.
 | Record | `none`, `zlib`, `zstd` | `zlib` is RFC 1950, one stream per record (not gzip). `zstd` writes the content size in each frame, as slow5lib requires. |
 | Signal | `none`, `svb-zd`, `ex-zd` | `svb-zd` is zigzag deltas in streamvbyte form. `ex-zd` quantises and stores exceptions separately; it cannot encode an empty signal. |
 
-The default is `zlib` + `svb-zd`, slow5tools' default. pyslow5 (and so
-blue-crab and buttery-eel) cannot read `zstd`, which is why it is opt-in.
+The default is `zstd` + `svb-zd`. Not every reader supports `zstd`: as observed,
+the bioconda slow5tools 1.5.0 in the pixi env is built without it ("slow5lib has
+not been compiled with zstd support") and cannot read default output; the pyslow5 1.5.0 in the same env does read it,
+and other pyslow5 builds were not tested. `-c zlib` (slow5tools' own default) is the
+portable choice.
 
 POD5's VBZ is a different codec at every layer, so conversion always decodes
 and re-encodes the signal.

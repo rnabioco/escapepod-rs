@@ -44,8 +44,9 @@ the inputs:
   one .blow5/.slow5 -> .blow5/.slow5 output   re-encode with other codecs
 
 Directories are expanded recursively to the input extensions for the direction.
-Output order equals input order. The defaults (zlib + svb-zd) are what
-slow5tools writes and what pyslow5 can read; zstd is opt-in.
+Output order equals input order. The defaults are zstd + svb-zd.
+slow5tools built without zstd (e.g. bioconda 1.5.0) cannot read zstd; use
+`-c zlib` for a file every tool reads.
 
 Examples:
   escpod convert run/*.pod5 -o run.blow5
@@ -62,7 +63,7 @@ pub struct ConvertArgs {
     #[arg(short, long, required = true, value_name = "FILE")]
     pub output: PathBuf,
 
-    /// Record compression (.blow5 output only) [default: zlib]
+    /// Record compression (.blow5 output only) [default: zstd]
     #[arg(short = 'c', long, value_enum, value_name = "CODEC")]
     pub record_compression: Option<RecordCodec>,
 
@@ -237,7 +238,7 @@ pub fn run(args: ConvertArgs, durability: Durability) -> anyhow::Result<()> {
     }
 
     let opts = ConvertOptions {
-        record: record_codec(args.record_compression.unwrap_or(RecordCodec::Zlib)),
+        record: record_codec(args.record_compression.unwrap_or(RecordCodec::Zstd)),
         signal: signal_codec(args.signal_compression.unwrap_or(SignalCodec::SvbZd)),
         index: args.index,
         durability,
