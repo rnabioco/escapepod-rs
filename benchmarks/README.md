@@ -1,5 +1,83 @@
 # Benchmark Results
 
+## `escpod convert` vs blue-crab and slow5tools (2026-11-30)
+
+`benchmarks/benchmark_convert.sh`, escpod 0.34.0+b867009 (`--release`), blue-crab
+0.6.0, slow5tools 1.5.0 (bioconda, the `slow5-compat` pixi env). One node:
+`srun -p rna -c 32 --mem 32G`, compute17, Xeon Gold 6240R, 32 allocated CPUs, 32
+threads for every tool. Input: one real POD5,
+`2026-aars-in-vitro/data/20260529_THRRS_C182A_ED/.../pod5/PAY37821_a1cde53f_d9258294_5.pod5`
+(1,487,734,328 bytes), symlinked into node-local scratch; outputs went to
+node-local `/tmp` and were deleted after each run. Three reps, arms interleaved,
+rep 1 a warm-up; the table is rep 2 (rep 3 agrees within 3% on every row; the
+spread is in `~/scratch/blow5-convert-bench/real.txt`). `util` is CPU
+(user+sys) over wall x 32. MB/s is input bytes over wall.
+
+| Arm | Tool | Output | Wall | CPU | util | MB/s | Max RSS | Out bytes |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| A POD5 -> BLOW5 | escpod, zstd+svb-zd (default) | blow5 | 6.41 s | 17.5 s | 8.5% | 221 | 2.6 G | 1,502,737,999 |
+| A POD5 -> BLOW5 | escpod, zlib+svb-zd | blow5 | 8.18 s | 85.6 s | 32.7% | 173 | 2.6 G | 1,494,737,328 |
+| A POD5 -> BLOW5 | blue-crab p2s, zlib+svb-zd (`-p 1 -t 32`) | blow5 | 25.00 s | 172.6 s | 21.6% | 57 | 2.0 G | 1,505,974,169 |
+| B BLOW5 -> POD5 | escpod | pod5 | 1.47 s | 24.4 s | 51.9% | 970 | 1.8 G | 1,488,467,840 |
+| B BLOW5 -> POD5 | blue-crab s2p | pod5 | 24.26 s | 25.3 s | 3.3% | 59 | 0.15 G | 1,488,536,072 |
+| C zlib+svb-zd -> zlib+ex-zd | escpod | blow5 | 3.41 s | 93.4 s | 85.6% | 418 | 1.7 G | 1,398,608,918 |
+| C zlib+svb-zd -> zlib+ex-zd | slow5tools view -t 32 | blow5 | 5.24 s | 110.6 s | 65.9% | 272 | 0.5 G | 1,406,244,789 |
+
+Arm B and C read a 1,494,737,328-byte zlib+svb-zd BLOW5 that escpod derived once
+from the same POD5 (not timed); MB/s there is over that file. `cat input >
+/dev/null` on the POD5: **3.59 s cold** (395 MB/s), 2.34 s warm.
+
+What it says:
+
+- escpod is faster than the other tool in every arm. Wall: 3.1x (A, zlib; 3.9x
+  for the zstd default), 16.5x (B), 1.5x (C). CPU: 2.0x (A, zlib; 9.9x for
+  zstd) and 1.2x (C) less. B's CPU is level (24 s against 25 s) because blue-crab's s2p is one Python process, which is
+  also why it holds 3% of the cores.
+- The default zstd costs a quarter of the CPU of zlib (17.5 s against 85.6 s)
+  for a file 0.5% larger on this data: signal bytes dominate and neither codec
+  shrinks them much. The reason it is the default is CPU, not size.
+- **Plan acceptance, arm A.** CPU utilisation is under 50% of the allocated
+  cores (8.5% and 32.7%): met. Wall within 1.5x of the cold `cat` is **not**
+  met: 6.41 s is 1.8x of 3.59 s (2.7x of the warm 2.34 s). The pipeline is not
+  CPU-bound (zstd used 2.7 cores on average of 32) and not read-bound (the
+  input read is 2.3-3.6 s); a serial stage sets the pace, and the zlib arm,
+  which has five times the CPU work, loses only 1.8 s of wall. The stage was
+  not isolated here (candidates: the single reader decoding VBZ, the single
+  writer stage); it is the first thing to profile if A is worth more speed.
+  The canonical `.p5s` sidecar sits beside the real file, not beside the
+  symlink, so escpod built its read index in memory in every rep.
+- Every run exited 0; equality of the *content* is the job of the tests and of
+  `pixi run -e slow5-compat test-slow5-compat`, not of this script.
+- Smoke run on the tracked 20-read POD5 (`escapepod-classify`'s
+  `trna_reads.pod5`, 207,912 bytes, 4 CPUs): all arms exit 0; escpod 0.06-0.08 s
+  against blue-crab 3.2 s (a Python start-up) and slow5tools 0.13 s. This size
+  measures process start-up, not conversion, and is only there to prove the
+  script runs.
+
+### Deviations from the plan
+
+- Default output compression is zstd+svb-zd (plan: zlib), so arm A has two
+  escpod rows; the foreign tools use zlib because bioconda slow5tools 1.5.0
+  has no zstd. There is therefore no foreign zstd arm and no ex-zd arm with
+  zstd.
+- Arm C's input is escpod's own zlib+svb-zd BLOW5, not a foreign file;
+  both tools read the same bytes.
+- Outputs are on node-local `/tmp` (not `~/scratch`) so the write side is not
+  a BeeGFS measurement; only the small logs and `/usr/bin/time` reports are in
+  `~/scratch/blow5-convert-bench/`.
+- 1.49 GB is one file and a single warm-ish point on one
+  node; blue-crab in arm B is capped by being single-process, so read arm B as
+  "escpod against what a user gets by default", not as a codec comparison.
+
+### Reproducing
+
+```bash
+pixi install -e slow5-compat      # blue-crab, slow5tools (login node, networked)
+cargo build --release -p escapepod-cli
+srun -p rna -c 32 --mem 32G -- benchmarks/benchmark_convert.sh \
+    --pod5 /path/to/one.pod5 --threads 32 --reps 3 --out ~/scratch/convert-bench
+```
+
 ## Dwell-penalty DP: still 72% of CPU post-transpose, `max_check` halved (2026-09-09)
 
 A flat `perf` profile (`-F 499`, no call graph — `--call-graph dwarf` hangs
