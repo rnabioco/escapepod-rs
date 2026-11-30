@@ -366,7 +366,7 @@ fn run_resquiggle(args: ResquiggleRunArgs) -> anyhow::Result<()> {
             }
         }
 
-        let mut inner = writer.into_inner();
+        let inner = writer.into_inner();
         inner.finish()?;
         Ok(count)
     });
