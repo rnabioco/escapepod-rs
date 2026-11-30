@@ -490,26 +490,17 @@ pub fn pod5_to_slow5(
                 // whole conversion (~250 MB/s with every encoder idle).
                 // Each slice is still one ascending sweep.
                 //
-                // The reader parses the signal footer lazily, inside a
-                // `OnceLock` whose initialiser itself fans out over rayon. Hit
-                // first from several pool tasks at once, a worker waiting in
-                // that initialiser can steal a sibling slice that then blocks
-                // on the same `OnceLock`: a deadlock. So the first slice is
-                // fetched here, serially, before any fan-out.
-                let first = req.len().min(POD5_FETCH_MIN_READS);
-                let mut chunks = inp.reader.get_compressed_signal_bulk(&req[..first])?;
-                let req = &req[first..];
                 let per = req
                     .len()
                     .div_ceil(2 * rayon::current_num_threads())
                     .max(POD5_FETCH_MIN_READS);
-                chunks.extend(
-                    req.par_chunks(per)
-                        .map(|part| inp.reader.get_compressed_signal_bulk(part))
-                        .collect::<escapepod_pod5::Result<Vec<_>>>()?
-                        .into_iter()
-                        .flatten(),
-                );
+                let chunks: Vec<_> = req
+                    .par_chunks(per)
+                    .map(|part| inp.reader.get_compressed_signal_bulk(part))
+                    .collect::<escapepod_pod5::Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 let items = batch
                     .into_iter()
                     .zip(chunks)

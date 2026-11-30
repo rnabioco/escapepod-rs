@@ -514,10 +514,26 @@ impl ArrowIpcFooter {
     /// serial path at any size, which is the A/B lever and the way back.
     fn read_row_counts(full_ipc: &[u8], wanted: &[(usize, i64)]) -> Result<Vec<(usize, u64)>> {
         let read_one = |&(i, off): &(usize, i64)| {
+            #[cfg(test)]
+            tests::WALK_THREADS
+                .lock()
+                .unwrap()
+                .insert(std::thread::current().id());
             Ok((i, Self::parse_batch_row_count(full_ipc, off as usize)?))
         };
 
-        if wanted.len() < ROW_COUNT_PARALLEL_MIN || footer_walk_forced_serial() {
+        // Never fan out from a pool worker. The only caller is the lazy
+        // `Reader::signal_ipc_footer` init inside a `OnceLock`: a worker
+        // running it that parks in `par_iter` can steal a sibling task that
+        // blocks on the same `OnceLock`, and with every worker so parked
+        // nothing is left to finish the init — a deadlock (#538). Serial on a
+        // worker costs only the cold-open overlap, and only for the one task
+        // that wins the init; a calling thread outside the pool keeps the
+        // concurrent walk.
+        if wanted.len() < ROW_COUNT_PARALLEL_MIN
+            || footer_walk_forced_serial()
+            || rayon::current_thread_index().is_some()
+        {
             return wanted.iter().map(read_one).collect();
         }
         wanted.par_iter().map(read_one).collect()
@@ -1255,8 +1271,53 @@ mod tests {
     /// some other batch's row count and every cumulative offset after the
     /// first short batch wrong. Nothing about the shape of the answer would
     /// look off. So this asserts the mapping, not the multiset.
+    /// Threads that ran a row-count walk step, and the lock that keeps the
+    /// two tests reading it from seeing each other's.
+    pub(super) static WALK_THREADS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+    > = std::sync::LazyLock::new(Default::default);
+    static WALK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// #538: the lazy signal-footer init runs this walk inside a `OnceLock`.
+    /// From a pool worker it must not fan out, or a worker parked in the walk
+    /// can steal a task that blocks on that same `OnceLock` (a deadlock that
+    /// needs a cold, slow init to hit, so it is the *absence of fan-out* that
+    /// is pinned here). From a plain thread the walk stays concurrent.
+    #[test]
+    fn row_count_walk_stays_serial_on_a_pool_worker() {
+        let _g = WALK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let path = many_batch_pod5(tmp.path());
+        let reader = crate::Reader::open(&path).expect("open");
+        let bytes = reader.signal_table_bytes().expect("signal bytes");
+        let footer = ArrowIpcFooter::parse(bytes).expect("parse");
+        let wanted: Vec<(usize, i64)> = footer
+            .record_batches
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, b.offset))
+            .collect();
+        assert!(wanted.len() >= ROW_COUNT_PARALLEL_MIN);
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .expect("pool");
+        // Many attempts: a parallel walk usually, not always, lands on >1 thread.
+        for _ in 0..50 {
+            WALK_THREADS.lock().unwrap().clear();
+            pool.install(|| ArrowIpcFooter::read_row_counts(bytes, &wanted).expect("counts"));
+            assert_eq!(
+                WALK_THREADS.lock().unwrap().len(),
+                1,
+                "walk fanned out from a pool worker"
+            );
+        }
+    }
+
     #[test]
     fn parallel_row_counts_keep_their_batch() {
+        let _g = WALK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let path = many_batch_pod5(tmp.path());
 
