@@ -135,14 +135,14 @@ def test_to_pandas_polars():
     pd = pytest.importorskip("pandas")
     df = r.to_pandas()
     assert isinstance(df, pd.DataFrame) and len(df) == 8
-    pl = pytest.importorskip("polars")
+    pytest.importorskip("polars")
     assert r.to_polars().height == 8
 
 
 def test_windows_cross_boundaries(tmp_path):
     """More records than one decode window (2048) arrive complete and in order."""
     lines = ASCII.read_text().splitlines()
-    first = next(i for i, l in enumerate(lines) if not l.startswith(("#", "@")))
+    first = next(i for i, line in enumerate(lines) if not line.startswith(("#", "@")))
     head, rec = lines[:first], lines[first].split("\t")
     n = 5000
     body = []
