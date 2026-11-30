@@ -1082,6 +1082,7 @@ dependencies = [
  "criterion",
  "escapepod-pod5",
  "flate2",
+ "memchr",
  "rand 0.10.4",
  "rayon",
  "svb",
