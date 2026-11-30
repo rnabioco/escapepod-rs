@@ -59,6 +59,12 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// - If path is a file, return it as a single-element vector
 /// - If path is a directory, find all *.pod5 files recursively
 pub fn resolve_pod5_inputs(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    resolve_inputs(path, &["pod5"], "POD5")
+}
+
+/// [`resolve_pod5_inputs`] for any set of extensions; `what` names the format
+/// in the "none found" error.
+pub fn resolve_inputs(path: &Path, exts: &[&str], what: &str) -> anyhow::Result<Vec<PathBuf>> {
     if path.is_file() {
         return Ok(vec![path.to_path_buf()]);
     }
@@ -67,13 +73,13 @@ pub fn resolve_pod5_inputs(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
         let mut files = Vec::new();
         for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
             let p = entry.path();
-            if p.is_file() && p.extension().is_some_and(|e| e == "pod5") {
+            if p.is_file() && p.extension().is_some_and(|e| exts.iter().any(|x| e == *x)) {
                 files.push(p.to_path_buf());
             }
         }
 
         if files.is_empty() {
-            anyhow::bail!("No POD5 files found in directory: {}", path.display());
+            anyhow::bail!("No {what} files found in directory: {}", path.display());
         }
 
         files.sort();
@@ -204,17 +210,27 @@ pub fn check_output_not_input(output: &Path, inputs: &[PathBuf]) -> anyhow::Resu
 /// Each input can be a file or directory. Directories are expanded recursively.
 /// Returns an error if no POD5 files are found.
 pub fn collect_pod5_inputs(inputs: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    collect_inputs(inputs, &["pod5"], "POD5")
+}
+
+/// [`collect_pod5_inputs`] for any set of extensions (directories expand to
+/// files with one of `exts`).
+pub fn collect_inputs(
+    inputs: &[PathBuf],
+    exts: &[&str],
+    what: &str,
+) -> anyhow::Result<Vec<PathBuf>> {
     if inputs.is_empty() {
         anyhow::bail!("No input files specified");
     }
 
     let mut all_files = Vec::new();
     for input in inputs {
-        all_files.extend(resolve_pod5_inputs(input)?);
+        all_files.extend(resolve_inputs(input, exts, what)?);
     }
 
     if all_files.is_empty() {
-        anyhow::bail!("No POD5 files found in specified inputs");
+        anyhow::bail!("No {what} files found in specified inputs");
     }
 
     // Dedupe, preserving the order the caller gave. Inputs are allowed to

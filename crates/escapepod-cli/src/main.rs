@@ -90,6 +90,7 @@ Examples:
   escpod view input.pod5 --ids              Extract just read IDs
   escpod inspect summary input.pod5         Show file summary
   escpod merge *.pod5 -o merged.pod5        Merge multiple files
+  escpod convert in.pod5 -o out.blow5       Convert to/from SLOW5/BLOW5
   escpod filter in.pod5 -i ids.txt -o out.pod5   Filter by read IDs
   escpod summary input.pod5                 Comprehensive statistics
 
@@ -199,6 +200,9 @@ Examples:
         #[command(subcommand)]
         command: InspectCommands,
     },
+
+    /// Convert between POD5 and SLOW5/BLOW5
+    Convert(commands::convert::ConvertArgs),
 
     /// Merge multiple POD5 files into one
     #[command(after_help = "\
@@ -558,6 +562,7 @@ fn requested_threads(command: &Commands) -> Option<usize> {
         Commands::Demux(args) => commands::demux::requested_threads(args),
 
         Commands::Classify(args) => args.threads,
+        Commands::Convert(args) => args.threads,
 
         // No `--threads` flag; these run on the default pool.
         Commands::View { .. } | Commands::Repack { .. } => None,
@@ -821,6 +826,8 @@ fn main() -> anyhow::Result<()> {
         Commands::Demux(args) => commands::demux::run(args),
 
         Commands::Classify(args) => commands::classify::run(args),
+
+        Commands::Convert(args) => commands::convert::run(args, durability),
 
         #[cfg(feature = "experimental")]
         Commands::Resquiggle(args) => commands::resquiggle::run(args),

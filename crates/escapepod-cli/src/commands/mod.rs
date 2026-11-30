@@ -6,6 +6,7 @@
 pub mod annotate;
 pub mod bam_filter;
 pub mod classify;
+pub mod convert;
 pub mod demux;
 pub mod filter;
 pub mod index;

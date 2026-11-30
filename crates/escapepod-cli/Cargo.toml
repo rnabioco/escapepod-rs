@@ -20,6 +20,7 @@ required-features = ["cli"]
 [dependencies]
 escapepod-signal = { workspace = true }
 escapepod-demux = { workspace = true }
+escapepod-slow5 = { workspace = true }
 # `fnn-onnx` (the per-base-feature ONNX variant of a charging bundle) and
 # `waveform-onnx` (the windowed raw-signal variant) are always on: tract is
 # already in the binary, and a binary that cannot load the shipped bundle
