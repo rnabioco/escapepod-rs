@@ -27,6 +27,7 @@ arrow = { workspace = true }
 criterion = "0.8.2"
 rand = "0.10"
 tempfile = "3"
+tracing-subscriber = { workspace = true }
 
 [[bench]]
 harness = false

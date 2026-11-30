@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
+use std::time::{Duration, Instant};
 
 use escapepod_pod5::compression::{compress_signal, decompress_signal};
 use escapepod_pod5::utils::deduplicate_run_infos;
@@ -259,26 +260,52 @@ where
     W: Send,
     E: Send,
 {
+    let start = Instant::now();
     std::thread::scope(|scope| {
         let (tx1, rx1) = sync_channel::<W>(2);
         let (tx2, rx2) = sync_channel::<E>(2);
         let prod = scope.spawn(move || {
-            let mut emit = |w: W| tx1.send(w).is_ok();
-            produce(&mut emit)
+            // Time spent blocked handing a window on: the rest is producing.
+            let t0 = Instant::now();
+            let mut blocked = Duration::ZERO;
+            let mut emit = |w: W| {
+                let t = Instant::now();
+                let ok = tx1.send(w).is_ok();
+                blocked += t.elapsed();
+                ok
+            };
+            let res = produce(&mut emit);
+            (res, t0.elapsed().saturating_sub(blocked), blocked)
         });
         let snk = scope.spawn(move || {
             let mut st = state;
-            while let Ok(e) = rx2.recv() {
+            let (mut waited, mut busy) = (Duration::ZERO, Duration::ZERO);
+            loop {
+                let t = Instant::now();
+                let Ok(e) = rx2.recv() else { break };
+                let t2 = Instant::now();
+                waited += t2 - t;
                 sink(&mut st, e)?;
+                busy += t2.elapsed();
             }
-            Ok::<S, Error>(st)
+            Ok::<_, Error>((st, waited, busy))
         });
 
         let mut main_res: Result<()> = Ok(());
-        while let Ok(w) = rx1.recv() {
-            match process(w) {
+        let (mut starved, mut busy, mut blocked) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        loop {
+            let t = Instant::now();
+            let Ok(w) = rx1.recv() else { break };
+            let t2 = Instant::now();
+            starved += t2 - t;
+            let res = process(w);
+            let t3 = Instant::now();
+            busy += t3 - t2;
+            match res {
                 Ok(e) => {
-                    if tx2.send(e).is_err() {
+                    let sent = tx2.send(e).is_ok();
+                    blocked += t3.elapsed();
+                    if !sent {
                         break;
                     }
                 }
@@ -291,10 +318,26 @@ where
         drop(rx1);
         drop(tx2);
         let snk_res = snk.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-        let prod_res = prod.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+        let (prod_res, prod_busy, prod_blocked) =
+            prod.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
         main_res?;
-        let st = snk_res?;
+        let (st, sink_waited, sink_busy) = snk_res?;
         prod_res?;
+        // Which stage set the pace: the one that was busy while the others
+        // waited on it.
+        let wall = start.elapsed();
+        tracing::debug!(
+            "convert pipeline {:.2}s: read {:.2}s (blocked on a full queue {:.2}s); \
+             encode {:.2}s (starved {:.2}s, blocked {:.2}s); write {:.2}s (starved {:.2}s)",
+            wall.as_secs_f64(),
+            prod_busy.as_secs_f64(),
+            prod_blocked.as_secs_f64(),
+            busy.as_secs_f64(),
+            starved.as_secs_f64(),
+            blocked.as_secs_f64(),
+            sink_busy.as_secs_f64(),
+            sink_waited.as_secs_f64(),
+        );
         Ok(st)
     })
 }

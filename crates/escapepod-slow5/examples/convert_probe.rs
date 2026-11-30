@@ -6,8 +6,8 @@
 //! convert_probe <dir> <case> [reps]
 //! ```
 //!
-//! `<dir>` holds the synthetic inputs (`in.pod5`, `in.blow5` zlib+svb-zd,
-//! `in.slow5`); they are generated on first use (`ESCAPEPOD_BENCH_READS`,
+//! `<dir>` holds the inputs (`in.pod5`, `in.blow5` zlib+svb-zd, `in.slow5`);
+//! each is generated on first use (`ESCAPEPOD_BENCH_READS`,
 //! default 2000) and reused after, so every arm reads the same files. Cases:
 //! `p2b-zlib`, `p2b-zstd`, `p2b-exzd`, `p2b-none`, `p2s`, `b2p`, `s2p`, `b2b-same`,
 //! `b2b-recode`. Prints one line per rep: `case rep wall_s cpu_s`.
@@ -50,6 +50,11 @@ fn reads() -> usize {
 }
 
 fn main() {
+    // `RUST_LOG=escapepod_slow5=debug` prints the pipeline's per-stage timings.
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
     let args: Vec<String> = std::env::args().collect();
     let dir = Path::new(&args[1]);
     let case = args[2].as_str();
@@ -64,13 +69,15 @@ fn main() {
         support::write_pod5(&pod5, reads());
     }
     let pod5_in = std::slice::from_ref(&pod5);
-    for (p, o) in [
-        (&blow5, ConvertOptions::default()),
-        (&slow5, ConvertOptions::default()),
-    ] {
-        if !p.exists() {
-            pod5_to_slow5(pod5_in, p, &o, &nop).unwrap();
-        }
+    // Only the input this case reads. `in.pod5` may be a symlink to a real
+    // file (never a copy); the derived inputs are written beside it.
+    let need = match case {
+        "b2p" | "b2b-same" | "b2b-recode" => Some(&blow5),
+        "s2p" => Some(&slow5),
+        _ => None,
+    };
+    if let Some(p) = need.filter(|p| !p.exists()) {
+        pod5_to_slow5(pod5_in, p, &ConvertOptions::default(), &nop).unwrap();
     }
 
     let out = dir.join(format!("out-{}", std::process::id()));
