@@ -213,6 +213,78 @@ fn num<T: std::str::FromStr>(b: &[u8], what: &str) -> std::result::Result<T, Str
         .map_err(|_| format!("bad {what} {:?}", String::from_utf8_lossy(b)))
 }
 
+/// Append `v` in decimal, as `Display` would.
+#[cfg(test)]
+fn push_i16(out: &mut Vec<u8>, v: i16) {
+    let mut buf = [0u8; 7];
+    let n = put_i16(&mut buf, 0, v);
+    out.extend_from_slice(&buf[..n]);
+}
+
+/// `"00".."99"`, two bytes per entry.
+const DIGIT_PAIRS: [u8; 200] = {
+    let mut t = [0u8; 200];
+    let mut i = 0;
+    while i < 100 {
+        t[2 * i] = b'0' + (i / 10) as u8;
+        t[2 * i + 1] = b'0' + (i % 10) as u8;
+        i += 1;
+    }
+    t
+};
+
+/// Write `v` in decimal at `buf[p..]` (at most 6 bytes) and return the new end.
+#[inline(always)]
+fn put_i16(buf: &mut [u8], mut p: usize, v: i16) -> usize {
+    if v < 0 {
+        buf[p] = b'-';
+        p += 1;
+    }
+    let u = u32::from(v.unsigned_abs());
+    let n = match u {
+        0..=9 => 1,
+        10..=99 => 2,
+        100..=999 => 3,
+        1000..=9999 => 4,
+        _ => 5,
+    };
+    let end = p + n;
+    let (mut u, mut i) = (u, end);
+    while u >= 100 {
+        let r = (u % 100) as usize;
+        u /= 100;
+        i -= 2;
+        buf[i..i + 2].copy_from_slice(&DIGIT_PAIRS[2 * r..2 * r + 2]);
+    }
+    if u >= 10 {
+        i -= 2;
+        buf[i..i + 2].copy_from_slice(&DIGIT_PAIRS[2 * u as usize..2 * u as usize + 2]);
+    } else {
+        buf[i - 1] = b'0' + u as u8;
+    }
+    end
+}
+
+/// Append the signal as comma-separated decimals, as `Display` would write
+/// each sample. Samples are formatted into a stack block and appended a block
+/// at a time.
+fn push_signal(out: &mut Vec<u8>, signal: &[i16]) {
+    const BLOCK: usize = 256;
+    let mut buf = [0u8; BLOCK * 7];
+    out.reserve(signal.len() * 7);
+    for (bi, block) in signal.chunks(BLOCK).enumerate() {
+        let mut p = 0;
+        for (i, &s) in block.iter().enumerate() {
+            if bi > 0 || i > 0 {
+                buf[p] = b',';
+                p += 1;
+            }
+            p = put_i16(&mut buf, p, s);
+        }
+        out.extend_from_slice(&buf[..p]);
+    }
+}
+
 fn parse_f64(b: &[u8], what: &str) -> std::result::Result<f64, String> {
     if b == b"." {
         Ok(f64::NAN)
@@ -414,12 +486,7 @@ fn format_inner(r: &Slow5Record, h: &Slow5Header, out: &mut Vec<u8>) -> Result<(
         put_f64(r, out, v, what)?;
     }
     write!(out, "\t{}\t", r.signal.len()).expect("write to Vec");
-    for (i, s) in r.signal.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        write!(out, "{s}").expect("write to Vec");
-    }
+    push_signal(out, &r.signal);
     for (f, v) in h.aux.iter().zip(&r.aux) {
         out.push(b'\t');
         format_aux(r, &f.name, &f.ty, v, out)?;
@@ -957,6 +1024,24 @@ mod tests {
         assert_eq!(r.offset, -12.5);
         assert_eq!(r.range, 1479.1);
         assert_eq!(r.signal, vec![5, -6]);
+    }
+
+    #[test]
+    fn push_i16_matches_display() {
+        let mut out = Vec::new();
+        for v in i16::MIN..=i16::MAX {
+            out.clear();
+            push_i16(&mut out, v);
+            assert_eq!(out, v.to_string().as_bytes());
+        }
+        // Across block boundaries.
+        let all: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+        for n in [0, 1, 255, 256, 257, 513, all.len()] {
+            out.clear();
+            push_signal(&mut out, &all[..n]);
+            let want: Vec<String> = all[..n].iter().map(i16::to_string).collect();
+            assert_eq!(out, want.join(",").as_bytes(), "n {n}");
+        }
     }
 
     #[test]
