@@ -1045,6 +1045,7 @@ version = "0.34.0"
 dependencies = [
  "escapepod-classify",
  "escapepod-signal",
+ "escapepod-slow5",
  "numpy",
  "pyo3",
  "rayon",
