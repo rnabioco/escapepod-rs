@@ -3,10 +3,11 @@
 //! The byte-level codecs (`codec`): per-record compression (none, zlib, zstd)
 //! and signal compression (none, svb-zd, ex-zd). On top of them, the header
 //! model (`header`), the record model and its binary body (`record`), the BLOW5
-//! reader/writer (`blow5`) and the `.idx` index (`idx`). Conversions are
+//! reader/writer (`blow5`), the ASCII reader/writer (`ascii`) and the `.idx` index (`idx`). Conversions are
 //! layered on in later changes. Wire formats are pinned to slow5lib 1.5.0
 //! (file format 0.2.0).
 
+pub mod ascii;
 pub mod blow5;
 pub mod codec;
 pub mod error;

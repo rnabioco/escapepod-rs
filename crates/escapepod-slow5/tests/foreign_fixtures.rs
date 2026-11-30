@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use escapepod_pod5::Durability;
+use escapepod_slow5::ascii::{AsciiReader, AsciiWriter, format_record_line, parse_record_line};
 use escapepod_slow5::blow5::{
     Blow5Reader, Blow5Writer, DecodeScratch, EncodeScratch, RawRecord, WriterOpts, decode_record,
     encode_record,
@@ -214,4 +215,100 @@ fn idx_matches_slow5tools_index() {
         std::fs::read(&out).unwrap(),
         std::fs::read(fixtures().join("bc_zlib_svbzd.blow5.idx")).unwrap()
     );
+}
+
+fn read_ascii(path: &Path) -> (escapepod_slow5::header::Slow5Header, Vec<Slow5Record>) {
+    let mut r = AsciiReader::open(path).unwrap();
+    let h = r.header().clone();
+    let mut out = Vec::new();
+    loop {
+        let lines = r.next_lines(3).unwrap();
+        if lines.is_empty() {
+            break;
+        }
+        for l in lines {
+            out.push(
+                parse_record_line(&l, &h)
+                    .map_err(|e| e.with_path(path))
+                    .unwrap(),
+            );
+        }
+    }
+    (h, out)
+}
+
+/// Two aux values agree: floats within the `%f` quantum (NaN with NaN), the
+/// rest exactly.
+fn aux_close(a: &AuxValue, b: &AuxValue, what: &str) {
+    match (a, b) {
+        (AuxValue::F32(x), AuxValue::F32(y)) => {
+            assert!(
+                x.is_nan() && y.is_nan() || (f64::from(*x) - f64::from(*y)).abs() < 1e-6,
+                "{what}"
+            );
+        }
+        (AuxValue::F64(x), AuxValue::F64(y)) => {
+            assert!(x.is_nan() && y.is_nan() || (x - y).abs() < 1e-6, "{what}");
+        }
+        _ => assert_eq!(a, b, "{what}"),
+    }
+}
+
+#[test]
+fn ascii_fixture_matches_binary_fixtures() {
+    let (ah, arecs) = read_ascii(&fixtures().join("s5t_view.slow5"));
+    assert_eq!(arecs.len(), 8);
+    for name in BINARY {
+        let (reader, recs) = read_records(&fixtures().join(name));
+        let bh = reader.header();
+        assert_eq!(ah.read_groups, bh.read_groups, "{name}: attributes");
+        assert_eq!(ah.aux, bh.aux, "{name}: aux schema");
+        assert_eq!(recs.len(), arecs.len(), "{name}");
+        for ((_, b), a) in recs.iter().zip(&arecs) {
+            let what = format!("{name} {}", b.read_id);
+            assert_eq!(a.read_id, b.read_id, "{what}");
+            assert_eq!(a.read_group, b.read_group, "{what}");
+            assert_eq!(a.signal, b.signal, "{what}: signal");
+            close(a.digitisation, b.digitisation, &what);
+            close(a.offset, b.offset, &what);
+            close(a.range, b.range, &what);
+            close(a.sampling_rate, b.sampling_rate, &what);
+            assert_eq!(a.aux.len(), b.aux.len(), "{what}");
+            for (x, y) in a.aux.iter().zip(&b.aux) {
+                aux_close(x, y, &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn ascii_rewrite_reads_back_identically() {
+    let (h, recs) = read_ascii(&fixtures().join("s5t_view.slow5"));
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("rewrite.slow5");
+    let opts = WriterOpts {
+        index: true,
+        ..Default::default()
+    };
+    let mut w = AsciiWriter::create(&out, &h, opts).unwrap();
+    let mut buf = Vec::new();
+    for r in &recs {
+        buf.clear();
+        format_record_line(r, &h, &mut buf).unwrap();
+        w.write_line(&r.read_id, &buf).unwrap();
+    }
+    w.finish().unwrap();
+    let (h2, recs2) = read_ascii(&out);
+    assert_eq!(h, h2);
+    assert_eq!(format!("{recs:?}"), format!("{recs2:?}"));
+    // The text is stable under a second rewrite.
+    let out2 = dir.path().join("rewrite2.slow5");
+    let mut w = AsciiWriter::create(&out2, &h2, WriterOpts::default()).unwrap();
+    for r in &recs2 {
+        buf.clear();
+        format_record_line(r, &h2, &mut buf).unwrap();
+        w.write_line(&r.read_id, &buf).unwrap();
+    }
+    w.finish().unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&out2).unwrap());
 }
