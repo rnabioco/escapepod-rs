@@ -458,7 +458,21 @@ mod tests {
         );
 
         // A frame written without a content size falls back to the worst case.
-        let headerless = zstd::encode_all(svb16::encode(&samples).unwrap().as_slice(), 1).unwrap();
+        // Say so explicitly: `zstd::encode_all` is free to record the size
+        // (zstd 0.14.4 does), which defeated this test's premise.
+        let headerless = {
+            let svb = svb16::encode(&samples).unwrap();
+            let mut encoder = zstd::Encoder::new(Vec::new(), 1).unwrap();
+            encoder.include_contentsize(false).unwrap();
+            std::io::copy(&mut svb.as_slice(), &mut encoder).unwrap();
+            encoder.finish().unwrap()
+        };
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&headerless)
+                .ok()
+                .flatten(),
+            None
+        );
         assert_eq!(
             inflated_size(&headerless, total),
             svb16::max_encoded_size(total)
