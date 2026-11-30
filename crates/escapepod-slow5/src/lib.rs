@@ -1,11 +1,18 @@
 //! SLOW5/BLOW5 support for escapepod.
 //!
-//! This crate currently holds the byte-level codecs: per-record compression
-//! (none, zlib, zstd) and signal compression (none, svb-zd, ex-zd). The BLOW5
-//! container, header model and conversions are layered on top in later changes.
-//! Wire formats are pinned to slow5lib 1.5.0 (file format 0.2.0).
+//! The byte-level codecs (`codec`): per-record compression (none, zlib, zstd)
+//! and signal compression (none, svb-zd, ex-zd). On top of them, the header
+//! model (`header`), the record model and its binary body (`record`), the BLOW5
+//! reader/writer (`blow5`) and the `.idx` index (`idx`). Conversions are
+//! layered on in later changes. Wire formats are pinned to slow5lib 1.5.0
+//! (file format 0.2.0).
 
+pub mod blow5;
 pub mod codec;
 pub mod error;
+pub mod header;
+pub mod idx;
+pub mod record;
 
-pub use error::{Error, Result, Version};
+pub use error::{Error, Result};
+pub use header::Version;
