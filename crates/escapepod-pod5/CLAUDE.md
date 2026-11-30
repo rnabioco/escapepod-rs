@@ -54,6 +54,11 @@ Root CLAUDE.md "Build baseline and SLURM builds" for the `srun` form.
 - Sidecar mirror: `sidecar.rs:1034-1134`≡`:1861-1956`, `:683-762`≡`:1640-1698`.
 - `utils/dictionary.rs` dead.
 
+## Writer perf (rnabioco/escapepod-rs#539)
+- Bench: `io_hot_paths -- writer_precompressed` (the converter's `add_read_with_compressed_signal` path). Writer-thread time is memmove-dominated (~50%): builder copy + arrow-ipc's internal `arrow_data` copy + `BufWriter` copy. Only the last is ours to drop -> `WRITE_BUFFER_SIZE` 16 MiB -> 256 KiB (-18% bench wall).
+- Measured and killed: VBZ encode (already parallel in convert; `Writer::add_reads` exists for the rest), reads-table batch build (~2% of profile), dictionary bookkeeping (<0.5%), fsync (`Durability::None` default, none issued). Remaining copies need a hand-rolled IPC signal writer; not worth it while the reader is the slower stage.
+- BeeGFS timings of this path swing 0.8-6.4 s run to run; A/B with output on node-local `/tmp` and inputs symlinked.
+
 ## Do not
 - Copy `.pod5` into a worktree/test dir — root CLAUDE.md storage rules; symlink.
 - Put fixtures under `tests/data/` — bare `data/` is gitignored.

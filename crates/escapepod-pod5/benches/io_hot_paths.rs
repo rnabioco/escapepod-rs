@@ -335,6 +335,76 @@ fn bench_writer(c: &mut Criterion) {
     group.finish();
 }
 
+/// The converter's write path: signal already VBZ-compressed (by a rayon
+/// stage upstream), so this times only what the one writer thread does with it
+/// — chunk bookkeeping, signal/reads batch construction, Arrow IPC, file I/O.
+fn bench_writer_precompressed(c: &mut Criterion) {
+    use escapepod_pod5::{CompressedSignalChunk, compression::compress_signal};
+    use std::sync::Arc;
+
+    let mut group = c.benchmark_group("writer_precompressed");
+    group.sample_size(bench_sample_size(30));
+    let n_reads = fixture_read_count();
+    let samples = env_usize("ESCAPEPOD_BENCH_WRITER_SAMPLES", 20_000);
+    let chunk = WriterOptions::default().max_signal_chunk_size as usize;
+    // One compressed template per distinct signal; reads share them (Arc) so
+    // the fixture stays small while the writer still sees n_reads distinct ids.
+    let templates: Vec<Vec<Vec<u8>>> = (0..8u64)
+        .map(|k| {
+            pseudo_signal(samples, 0xC0DE + k)
+                .chunks(chunk)
+                .map(|c| compress_signal(c).unwrap())
+                .collect()
+        })
+        .collect();
+    let templates: Vec<Vec<Arc<[u8]>>> = templates
+        .into_iter()
+        .map(|t| t.into_iter().map(Arc::from).collect())
+        .collect();
+    let reads: Vec<(ReadData, Vec<CompressedSignalChunk>)> = (0..n_reads)
+        .map(|i| {
+            let read = sample_read(0, i as u32 + 1, samples as u64);
+            let chunks = templates[i % templates.len()]
+                .iter()
+                .enumerate()
+                .map(|(j, d)| CompressedSignalChunk {
+                    read_id: read.read_id,
+                    samples: if (j + 1) * chunk <= samples {
+                        chunk as u32
+                    } else {
+                        (samples - j * chunk) as u32
+                    },
+                    data: d.clone(),
+                })
+                .collect();
+            (read, chunks)
+        })
+        .collect();
+    let bytes: usize = reads
+        .iter()
+        .flat_map(|(_, c)| c.iter().map(|c| c.data.len()))
+        .sum();
+    group.throughput(Throughput::Bytes(bytes as u64));
+    group.bench_function(BenchmarkId::new("reads", n_reads), |bench| {
+        bench.iter_batched(
+            || TempDir::new().expect("tempdir"),
+            |tmp| {
+                let path = tmp.path().join("out.pod5");
+                let mut w = Writer::create(&path, WriterOptions::default()).unwrap();
+                w.add_run_info(sample_run_info("bench_pre")).unwrap();
+                for (read, chunks) in &reads {
+                    w.add_read_with_compressed_signal(read.clone(), chunks)
+                        .unwrap();
+                }
+                w.finish().unwrap();
+                tmp
+            },
+            criterion::BatchSize::SmallInput,
+        );
+    });
+    group.finish();
+}
+
 fn bench_merge(c: &mut Criterion) {
     let mut group = c.benchmark_group("merge_two_files");
     group.sample_size(bench_sample_size(30));
@@ -452,6 +522,7 @@ criterion_group!(
     bench_reader_signal_extraction,
     bench_reads_by_ids,
     bench_writer,
+    bench_writer_precompressed,
     bench_merge,
     bench_filter,
     bench_repack,
