@@ -1081,7 +1081,9 @@ dependencies = [
  "flate2",
  "rand 0.10.4",
  "svb",
+ "tempfile",
  "thiserror",
+ "tracing",
  "zstd",
 ]
 

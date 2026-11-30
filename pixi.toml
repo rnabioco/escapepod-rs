@@ -10,6 +10,7 @@ channels = ["conda-forge", "bioconda"]
 # syntax — on 0.76 the only spelling available re-keyed the workspace's single
 # platform and dragged every environment onto it, which is why this repository
 # fetched an onnxruntime wheel out of band until 2026-08-26.
+conda-pypi-map = { conda-forge = false, bioconda = false }
 platforms = ["linux-64", { name = "linux-64-cuda", platform = "linux-64", cuda = "12" }]
 
 # Deliberately empty. Its only job is to pin an environment to plain `linux-64`
@@ -85,6 +86,24 @@ lint-python = "ruff check tests/python && ruff format --check tests/python"
 typecheck-python = { cmd = "ty check tests/python crates/escapepod-python/escapepod.pyi", depends-on = [
   "build-python",
 ] }
+
+# SLOW5/BLOW5 interop: the tools the fixtures are generated with and the
+# readers the compat suite checks our output against. No solve-group, so the
+# default lock is untouched. pyslow5 1.5.0 is built WITHOUT zstd.
+[feature.slow5-compat.dependencies]
+slow5tools = "1.5.*"
+pyslow5 = "1.5.*"
+python = "3.11.*"
+numpy = "*"
+
+[feature.slow5-compat.pypi-dependencies]
+pod5 = ">=0.3.36,<0.4"
+blue-crab = "==0.6.0"
+
+[feature.slow5-compat.tasks]
+regen-slow5-fixtures = "bash crates/escapepod-slow5/tests/fixtures/regenerate.sh"
+# Placeholder until `escpod convert` lands.
+test-slow5-compat = "echo 'slow5 compat suite: not yet implemented'"
 
 # GPU (CUDA) feature. Covers the runtime needs of `--features gpu`, which is
 # the whole of escpod's GPU surface. Every leg `load-dynamic`/dlopens, so
@@ -257,5 +276,6 @@ docs = { features = ["docs", "cpu"], solve-group = "default" }
 gpu = { features = ["gpu"] }
 warpdemux-bench = { features = ["warpdemux-bench", "cpu"], solve-group = "default" }
 dev = { features = ["dev", "cpu"], solve-group = "default" }
+slow5-compat = { features = ["slow5-compat", "cpu"] }
 # dev + gpu combo for GPU work that still wants mold linking.
 dev-gpu = { features = ["dev", "gpu"] }

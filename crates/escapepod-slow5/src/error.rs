@@ -1,23 +1,10 @@
 //! Error type for the SLOW5/BLOW5 crate. Every file-related variant carries the
 //! path and prints it.
 
-use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// A SLOW5 file-format version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Version {
-    pub major: u8,
-    pub minor: u8,
-    pub patch: u8,
-}
-
-impl fmt::Display for Version {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
-    }
-}
+use crate::header::Version;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -52,6 +39,31 @@ pub enum Error {
     Io { path: PathBuf, source: io::Error },
     #[error(transparent)]
     Pod5(#[from] escapepod_pod5::Error),
+}
+
+impl Error {
+    /// Fill in the path of a file-related error that was raised below the
+    /// level that knows it (record decoding works on bytes, not files).
+    /// Variants that already carry a non-empty path are left alone.
+    #[must_use]
+    pub fn with_path(mut self, file: &Path) -> Self {
+        match &mut self {
+            Error::BadMagic { path }
+            | Error::UnsupportedVersion { path, .. }
+            | Error::UnsupportedCompression { path, .. }
+            | Error::Truncated { path, .. }
+            | Error::Header { path, .. }
+            | Error::Record { path, .. }
+            | Error::NotUuid { path, .. }
+            | Error::Io { path, .. } => {
+                if path.as_os_str().is_empty() {
+                    *path = file.to_path_buf();
+                }
+            }
+            Error::Codec(_) | Error::Invalid(_) | Error::Pod5(_) => {}
+        }
+        self
+    }
 }
 
 fn read_id_suffix(id: &Option<String>) -> String {
