@@ -1079,6 +1079,7 @@ version = "0.34.0"
 dependencies = [
  "arrow",
  "chrono",
+ "criterion",
  "escapepod-pod5",
  "flate2",
  "rand 0.10.4",

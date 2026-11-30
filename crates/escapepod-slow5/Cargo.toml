@@ -23,5 +23,10 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 arrow = { workspace = true }
+criterion = "0.8.2"
 rand = "0.10"
 tempfile = "3"
+
+[[bench]]
+harness = false
+name = "slow5_hot_paths"
