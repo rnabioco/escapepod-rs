@@ -63,3 +63,6 @@ notes/
 *.tsv.pkl
 # static-musl A/B builds (cargo zigbuild --target-dir target-musl, benchmarks/README.md)
 /target-musl/
+
+# pixi environments (local)
+.pixi/
