@@ -355,7 +355,10 @@ pub fn svb_zd_decode(data: &[u8], out: &mut Vec<i16>) -> Result<()> {
         )));
     }
     out.reserve(n);
-    svb::decode_svbzd_into(payload, n, out).map_err(|e| {
+    // The fused decoder (one SIMD pass: key decode, inverse zigzag, prefix
+    // sum) rather than `decode_svbzd_into`'s three passes and its `Vec<u32>`
+    // of codes; identical output (`svb_zd_fused_matches_three_pass`).
+    svb::decode_svbzd_fused_into(payload, n, out).map_err(|e| {
         out.clear();
         codec_err(format!("svb-zd: {e}"))
     })
@@ -587,6 +590,37 @@ mod tests {
                     svb_zd_data_len_ref(&keys, n),
                     "n {n} fill {fill:?}"
                 );
+            }
+        }
+    }
+
+    /// Payloads with arbitrary keys and data bytes, so codes of every width
+    /// (including deltas no encoder writes) reach both decoders.
+    #[test]
+    fn svb_zd_fused_matches_three_pass() {
+        let mut rng = StdRng::seed_from_u64(0xf05e);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for n in (0..300usize).chain([4095, 4096, 4097, 65_537]) {
+            for _ in 0..4 {
+                let keys: Vec<u8> = (0..n.div_ceil(4)).map(|_| rng.random()).collect();
+                let data_len = svb_zd_data_len(&keys, n);
+                let mut payload = keys;
+                payload.extend((0..data_len).map(|_| rng.random::<u8>()));
+                a.clear();
+                b.clear();
+                svb::decode_svbzd_into(&payload, n, &mut a).unwrap();
+                svb::decode_svbzd_fused_into(&payload, n, &mut b).unwrap();
+                assert_eq!(a, b, "n {n}");
+            }
+        }
+        // And real encoder output.
+        for len in LENGTHS {
+            for (name, s) in shapes(&mut rng, len) {
+                let mut enc = Vec::new();
+                svb::encode_svbzd_into(&s, &mut enc);
+                b.clear();
+                svb::decode_svbzd_fused_into(&enc, len, &mut b).unwrap();
+                assert_eq!(b, s, "{name} len {len}");
             }
         }
     }
