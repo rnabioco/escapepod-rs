@@ -30,6 +30,7 @@ escapepod-classify = { path = "crates/escapepod-classify", version = "0.34.0" }
 escapepod-demux = { path = "crates/escapepod-demux", version = "0.34.0" }
 escapepod-pod5 = { path = "crates/escapepod-pod5", version = "0.34.0" }
 escapepod-signal = { path = "crates/escapepod-signal", version = "0.34.0" }
+escapepod-slow5 = { path = "crates/escapepod-slow5", version = "0.34.0" }
 # Serialization
 flatbuffers = "25"
 indicatif = "0.18"
@@ -47,6 +48,8 @@ rayon = "1"
 # so the static-musl release binary stays self-contained — the transitive ureq
 # from `ort` uses native-tls→openssl, which we deliberately avoid here.
 sha2 = "0.11"
+# SLOW5/BLOW5 signal codecs (svb-zd, ex-zd); pure Rust, no runtime deps.
+svb = { version = "0.3.1", default-features = false, features = ["std", "simd-auto"] }
 thiserror = "2"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # Structured logging

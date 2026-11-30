@@ -1074,6 +1074,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "escapepod-slow5"
+version = "0.34.0"
+dependencies = [
+ "escapepod-pod5",
+ "flate2",
+ "rand 0.10.4",
+ "svb",
+ "thiserror",
+ "zstd",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2501,6 +2513,12 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "svb"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d24b5e86deb7e0fc94f48e39294eb751287c572f95642037bfe651028780b8c0"
 
 [[package]]
 name = "syn"
