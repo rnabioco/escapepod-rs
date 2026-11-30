@@ -39,6 +39,8 @@ use crate::record::Slow5Record;
 /// POD5 side window: reads and samples.
 const POD5_WINDOW_READS: usize = 4096;
 const POD5_WINDOW_SAMPLES: u64 = 32 << 20;
+/// Fewest reads per parallel signal fetch within a window.
+const POD5_FETCH_MIN_READS: usize = 64;
 /// SLOW5 side window: records and raw bytes.
 const SLOW5_WINDOW_RECORDS: usize = 4096;
 const SLOW5_WINDOW_BYTES: usize = 64 << 20;
@@ -482,7 +484,32 @@ pub fn pod5_to_slow5(
                     .enumerate()
                     .map(|(i, (r, _))| (i, std::mem::take(&mut r.signal_rows)))
                     .collect();
-                let chunks = inp.reader.get_compressed_signal_bulk(&req)?;
+                // One bulk call per slice of the window, the slices fetched
+                // in parallel: a single call demand-pages the signal one
+                // fault at a time, which on a network filesystem paced the
+                // whole conversion (~250 MB/s with every encoder idle).
+                // Each slice is still one ascending sweep.
+                //
+                // The reader parses the signal footer lazily, inside a
+                // `OnceLock` whose initialiser itself fans out over rayon. Hit
+                // first from several pool tasks at once, a worker waiting in
+                // that initialiser can steal a sibling slice that then blocks
+                // on the same `OnceLock`: a deadlock. So the first slice is
+                // fetched here, serially, before any fan-out.
+                let first = req.len().min(POD5_FETCH_MIN_READS);
+                let mut chunks = inp.reader.get_compressed_signal_bulk(&req[..first])?;
+                let req = &req[first..];
+                let per = req
+                    .len()
+                    .div_ceil(2 * rayon::current_num_threads())
+                    .max(POD5_FETCH_MIN_READS);
+                chunks.extend(
+                    req.par_chunks(per)
+                        .map(|part| inp.reader.get_compressed_signal_bulk(part))
+                        .collect::<escapepod_pod5::Result<Vec<_>>>()?
+                        .into_iter()
+                        .flatten(),
+                );
                 let items = batch
                     .into_iter()
                     .zip(chunks)
