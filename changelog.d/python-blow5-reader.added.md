@@ -1,1 +1,0 @@
-- **Python: `escapepod.Slow5Reader` reads BLOW5 and ASCII SLOW5.** Streaming iteration yields `Slow5Read` (int16 `signal`, calibrated `signal_pa`, calibration fields, `aux` dict, read-group attributes), signal decoded over rayon a window at a time with the GIL released; `to_dict`/`to_pandas`/`to_polars` give per-read metadata. Read-only.

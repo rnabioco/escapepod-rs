@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.35.0 (2026-11-30)
+
+### Added
+
+- **New crate `escapepod-slow5`: SLOW5/BLOW5 I/O in pure Rust** (#529, #531, #532, #533). BLOW5 and ASCII SLOW5 reader/writer, header model, `.idx`, POD5 <-> SLOW5 field mapping and streaming conversion pipelines, pinned to slow5lib 1.5.0 (file format 0.2.0) and tested against slow5tools-written fixtures. User-facing format and mapping tables: `docs/format/slow5.md`.
+- **`escpod convert`: POD5 <-> SLOW5/BLOW5** (#527). Converts between POD5 and ASCII/binary SLOW5 in either direction, and re-encodes a SLOW5/BLOW5 file with other codecs (`-c none|zlib|zstd`, `-s none|svb-zd|ex-zd`, `--index` for the `.idx`). Defaults are zstd record compression + svb-zd signal compression; the bioconda slow5tools 1.5.0 is built without zstd and cannot read it, so use `-c zlib` for a file every tool reads. The direction follows from the output extension and inputs; POD5 to POD5 is refused in favour of `escpod merge`.
+- **Python: `escapepod.Slow5Reader` reads BLOW5 and ASCII SLOW5.** Streaming iteration yields `Slow5Read` (int16 `signal`, calibrated `signal_pa`, calibration fields, `aux` dict, read-group attributes), signal decoded over rayon a window at a time with the GIL released; `to_dict`/`to_pandas`/`to_polars` give per-read metadata. Read-only.
+
+### Performance
+
+- **POD5 writer no longer double-buffers signal batches** (#539, #542). The `Writer`'s `BufWriter` drops from 16 MiB to 256 KiB so each ~10 MB signal batch skips one memcpy: writer microbench 146 -> 119.5 ms (-18%), `repack` faster, `merge`/`filter` unchanged (own writers). End-to-end BLOW5 -> POD5 wall moves ~2%, because the BLOW5 read stage is now the longer one. Output format unchanged.
+- **SLOW5 conversion hot loops and parallel POD5 signal fetch** (#537).
+
+### Fixed
+
+- **`Reader` could deadlock when first reached from parallel rayon tasks** (#538, #540). The lazy signal-footer parse ran its per-batch header walk on the shared rayon pool from inside a `OnceLock`; a pool worker parked there could steal a task blocking on the same lock. The walk is now serial when started on a pool worker and stays concurrent from a plain thread, so the cold-open win of #339 is kept.
+
+### Build / Tooling
+
+- Dependency bumps: noodles-bam/-bgzf/-csi/-sam together (#523, #530), parquet 60.2 (#521) and the cargo minor/patch groups (#520, #528).
+
 ## 0.34.0 (2026-11-07)
 
 ### Removed (breaking)
