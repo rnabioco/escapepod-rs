@@ -9,7 +9,7 @@
 //! `<dir>` holds the synthetic inputs (`in.pod5`, `in.blow5` zlib+svb-zd,
 //! `in.slow5`); they are generated on first use (`ESCAPEPOD_BENCH_READS`,
 //! default 2000) and reused after, so every arm reads the same files. Cases:
-//! `p2b-zlib`, `p2b-zstd`, `p2b-exzd`, `p2s`, `b2p`, `s2p`, `b2b-same`,
+//! `p2b-zlib`, `p2b-zstd`, `p2b-exzd`, `p2b-none`, `p2s`, `b2p`, `s2p`, `b2b-same`,
 //! `b2b-recode`. Prints one line per rep: `case rep wall_s cpu_s`.
 
 #[path = "../benches/support/mod.rs"]
@@ -101,6 +101,15 @@ fn main() {
                     pod5_in,
                     &out.join("o.blow5"),
                     &opts(RecordCompression::Zstd, SignalCompression::ExZd),
+                    &nop,
+                )
+                .unwrap(),
+            ),
+            "p2b-none" => drop(
+                pod5_to_slow5(
+                    pod5_in,
+                    &out.join("o.blow5"),
+                    &opts(RecordCompression::None, SignalCompression::None),
                     &nop,
                 )
                 .unwrap(),
