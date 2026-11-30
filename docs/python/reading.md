@@ -219,3 +219,34 @@ ds = escapepod.DatasetReader("run_dir/", recursive=False, pattern="*.pod5")
 `get_signal()`/`get_signal_pa()` and their bulk `get_signals*` forms,
 `byte_count()`, iteration, and `len()` — plus `paths`, `file_count`,
 `read_count`, and `run_infos` properties.
+
+## Reading SLOW5 / BLOW5 files
+
+`escapepod.Slow5Reader` reads BLOW5 and ASCII SLOW5 (the format is detected
+from the file's content, not its extension). Opening parses only the header;
+iterating streams the file once, decoding signal in parallel a window of
+records at a time with the GIL released, so memory stays bounded. Each
+`iter(reader)` starts from the beginning and is independent. The file does not
+store its read count, so there is no `len()`.
+
+```python linenums="1"
+with escapepod.Slow5Reader("reads.blow5") as reader:
+    reader.format                 # "blow5" or "slow5"
+    reader.record_compression     # "none" | "zlib" | "zstd"
+    reader.signal_compression     # "none" | "svb-zd" | "ex-zd"
+    reader.read_group_attributes  # list of {name: value}, one per read group
+    reader.aux_fields             # {name: type} aux schema
+    for read in reader:           # Slow5Read
+        read.read_id, read.channel, read.sampling_rate
+        read.signal               # numpy int16
+        read.signal_pa            # numpy float32, (adc + offset) * range / digitisation
+        read.aux                  # {name: value}; char* -> str, enum -> label
+```
+
+`read.calibrate_signal_array(adc)` mirrors the POD5 `ReadData` method, using
+the record's own `offset`, `range` and `digitisation`, and shares the same
+fused calibration as POD5 reads. `reader.to_dict()`, `to_pandas()` and
+`to_polars()` return per-read metadata (no signal) with one column per aux
+field. Aux sentinels (`INT32_MAX`, NaN) are returned as stored; an empty
+`char*` is `None`. Malformed or truncated files raise `escapepod.Slow5Error`
+naming the file. Reading only: write with `escpod convert`.

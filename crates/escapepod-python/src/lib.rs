@@ -6,6 +6,7 @@ mod error;
 mod read_data;
 mod reader;
 mod signal;
+mod slow5;
 mod writer;
 
 /// Python bindings for the escapepod POD5 library.
@@ -21,5 +22,6 @@ fn escapepod(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("Pod5Error", m.py().get_type::<error::Pod5Error>())?;
     signal::register(m)?;
     anchored::register(m)?;
+    slow5::register(m)?;
     Ok(())
 }

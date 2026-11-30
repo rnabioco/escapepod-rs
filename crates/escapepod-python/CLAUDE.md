@@ -6,6 +6,7 @@ Cluster/build policy: root `CLAUDE.md`. Published to PyPI as `escapepod`.
 
 - pyo3 (`abi3-py39`) bindings over `escapepod-signal` and `escapepod-classify` (default features — no ONNX).
 - Exposes `Reader`, `DatasetReader`, `Writer`, `ReadData`, `RunInfo`, `create_run_info`, `Pod5Error`; `mad_normalize`, `normalize_signal`, `refine_signal_map`, `span_statistics{,_batch}`, `KmerTable`; `AnchoredReads` + `ANCHOR_SOURCES`/`MASK_SOURCES` for the charging corpus builder.
+- `slow5.rs`: `Slow5Reader`/`Slow5Read` over `escapepod-slow5` (read-only; windowed rayon decode, GIL released; format sniffed by `BLOW5` magic).
 - Marshal only: rules about windows, features, anchors live in `escapepod-classify`.
 
 ## Build and test
