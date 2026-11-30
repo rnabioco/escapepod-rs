@@ -22,8 +22,13 @@ use std::io::{BufWriter, Cursor, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Write buffer size (16MB for efficient I/O, reduces syscall overhead)
-const WRITE_BUFFER_SIZE: usize = 16 * 1024 * 1024;
+/// Write buffer size. Deliberately small: a signal batch is ~10 MB, so a
+/// buffer larger than that makes `BufWriter` memcpy every batch before the
+/// kernel copies it again. At 256 KiB the Arrow IPC writer's big writes go
+/// straight to the file (writer-only bench, pre-compressed signal: 146 -> 120
+/// ms per 264 MB; convert write stage 0.43 -> 0.33 s) and the small header /
+/// padding writes still coalesce. Output bytes are identical.
+const WRITE_BUFFER_SIZE: usize = 256 * 1024;
 
 /// Options for writing POD5 files.
 #[derive(Debug, Clone)]
