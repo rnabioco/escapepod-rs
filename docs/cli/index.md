@@ -18,6 +18,7 @@ These commands are in the default build — no extra Cargo features required.
 | [view](view.md) | Display reads as a table (including sidecar annotation columns) |
 | [inspect](inspect.md) | Inspect file metadata, contents, and the `.p5s` sidecar |
 | [merge](merge.md) | Combine multiple POD5 files |
+| [convert](convert.md) | Convert between POD5 and SLOW5/BLOW5 |
 | [filter](filter.md) | Extract reads by ID list, criteria, or sidecar annotation |
 | [bam-filter](bam-filter.md) | Filter reads based on paired BAM file |
 | [subset](subset.md) | Split reads into multiple files based on CSV mapping |

@@ -969,6 +969,7 @@ dependencies = [
  "escapepod-classify",
  "escapepod-demux",
  "escapepod-signal",
+ "escapepod-slow5",
  "flate2",
  "indicatif",
  "libc",

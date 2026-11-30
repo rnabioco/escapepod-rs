@@ -19,6 +19,7 @@ nav = [
     { "view" = "cli/view.md" },
     { "inspect" = "cli/inspect.md" },
     { "merge" = "cli/merge.md" },
+    { "convert" = "cli/convert.md" },
     { "filter" = "cli/filter.md" },
     { "bam-filter" = "cli/bam-filter.md" },
     { "subset" = "cli/subset.md" },

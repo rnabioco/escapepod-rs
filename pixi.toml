@@ -102,8 +102,8 @@ blue-crab = "==0.6.0"
 
 [feature.slow5-compat.tasks]
 regen-slow5-fixtures = "bash crates/escapepod-slow5/tests/fixtures/regenerate.sh"
-# Placeholder until `escpod convert` lands.
-test-slow5-compat = "echo 'slow5 compat suite: not yet implemented'"
+# Needs a built escpod (`cargo build --release`).
+test-slow5-compat = "python tests/compat/test_slow5_compat.py"
 
 # GPU (CUDA) feature. Covers the runtime needs of `--features gpu`, which is
 # the whole of escpod's GPU surface. Every leg `load-dynamic`/dlopens, so
