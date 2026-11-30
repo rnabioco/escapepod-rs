@@ -1077,9 +1077,12 @@ dependencies = [
 name = "escapepod-slow5"
 version = "0.34.0"
 dependencies = [
+ "arrow",
+ "chrono",
  "escapepod-pod5",
  "flate2",
  "rand 0.10.4",
+ "rayon",
  "svb",
  "tempfile",
  "thiserror",

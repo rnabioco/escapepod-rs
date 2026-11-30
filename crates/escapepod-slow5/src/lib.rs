@@ -10,9 +10,11 @@
 pub mod ascii;
 pub mod blow5;
 pub mod codec;
+pub mod convert;
 pub mod error;
 pub mod header;
 pub mod idx;
+pub mod mapping;
 pub mod record;
 
 pub use error::{Error, Result};

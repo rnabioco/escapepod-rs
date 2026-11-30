@@ -11,5 +11,6 @@ pub(crate) mod table_builders;
 mod uuid;
 
 // Public re-exports (exposed through lib.rs)
+pub use pod5_assembler::deduplicate_run_infos;
 pub use statistics::{Statistics, compute_n50, compute_statistics};
 pub use uuid::parse_uuid_flexible;
