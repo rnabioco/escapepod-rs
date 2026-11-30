@@ -377,8 +377,95 @@ pub fn ex_zd_encode(s: &[i16], out: &mut Vec<u8>) -> Result<()> {
             "ex-zd cannot encode an empty signal (slow5lib cannot decode it); use svb-zd or none",
         ));
     }
-    svb::encode_exzd_into(s, out);
+    EXZD_ENC.with(|cell| ex_zd_encode_with(s, &mut cell.borrow_mut(), out));
     Ok(())
+}
+
+/// Reusable buffers for the ex-zd encoder.
+#[derive(Default)]
+struct ExZdEncodeScratch {
+    zd: Vec<u16>,
+    pos: Vec<u32>,
+    gaps: Vec<u32>,
+    val: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
+thread_local! {
+    static EXZD_ENC: RefCell<ExZdEncodeScratch> = RefCell::new(ExZdEncodeScratch::default());
+}
+
+/// Zigzag an `i16` delta into the `u16` domain.
+#[inline(always)]
+fn zigzag16(d: i16) -> u16 {
+    ((d as u16) << 1) ^ ((d >> 15) as u16)
+}
+
+/// ex-zd v0 of a non-empty `s`, appended to `out`; byte-identical to
+/// `svb::encode_exzd_into` (`ex_zd_encode_matches_svb`). That one runs the
+/// pipeline as separate passes, each into a fresh `Vec`, and pushes literals
+/// a byte at a time; here the shift, delta and zigzag are one vectorisable
+/// pass into a reused buffer and literal runs are narrowed in bulk.
+fn ex_zd_encode_with(s: &[i16], sc: &mut ExZdEncodeScratch, out: &mut Vec<u8>) {
+    // qts: the largest q <= EXZD_MAX_Q leaving every sample's low q bits zero
+    // (all-zero input: the maximum).
+    let or = s.iter().fold(0u16, |a, &x| a | x as u16);
+    let q = or.trailing_zeros().min(u32::from(EXZD_MAX_Q)) as u8;
+
+    // Zigzag deltas of the shifted samples, from an initial 0.
+    sc.zd.clear();
+    sc.zd.reserve(s.len());
+    sc.zd.push(zigzag16(s[0] >> q));
+    sc.zd.extend(
+        s[1..]
+            .iter()
+            .zip(s)
+            .map(|(&b, &a)| zigzag16((b >> q).wrapping_sub(a >> q))),
+    );
+
+    out.reserve(EXZD_HEAD + 2 + 4 + s.len());
+    out.push(0); // frame version
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.push(q);
+    out.extend_from_slice(&sc.zd[0].to_le_bytes());
+
+    // Patched coding of zd[1..]: values above a byte are exceptions, stored
+    // as position gaps and `value - 256`, each stream U32Classic-coded.
+    let rest = &sc.zd[1..];
+    sc.pos.clear();
+    sc.val.clear();
+    for (i, &v) in rest.iter().enumerate() {
+        if v > 255 {
+            sc.pos.push(i as u32);
+            sc.val.push(u32::from(v - 256));
+        }
+    }
+    out.extend_from_slice(&(sc.pos.len() as u32).to_le_bytes());
+    match sc.pos.len() {
+        0 => {}
+        1 => {
+            out.extend_from_slice(&sc.pos[0].to_le_bytes());
+            out.extend_from_slice(&sc.val[0].to_le_bytes());
+        }
+        _ => {
+            sc.gaps.clear();
+            sc.gaps.push(sc.pos[0]);
+            sc.gaps.extend(sc.pos.windows(2).map(|w| w[1] - w[0] - 1));
+            for stream in [&sc.gaps, &sc.val] {
+                sc.bytes.clear();
+                svb::u32::U32Classic.encode_into(stream, &mut sc.bytes);
+                out.extend_from_slice(&(sc.bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(&sc.bytes);
+            }
+        }
+    }
+    // Literals: every value that fits a byte, in order.
+    let mut start = 0;
+    for &p in &sc.pos {
+        out.extend(rest[start..p as usize].iter().map(|&v| v as u8));
+        start = p as usize + 1;
+    }
+    out.extend(rest[start..].iter().map(|&v| v as u8));
 }
 
 /// Reusable decoder state for [`ex_zd_decode`]; keeps `svb` out of the public API.
@@ -591,6 +678,41 @@ mod tests {
                     "n {n} fill {fill:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ex_zd_encode_matches_svb() {
+        let mut rng = StdRng::seed_from_u64(0xe2c0);
+        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+        let mut check = |s: &[i16], what: &str| {
+            ours.clear();
+            theirs.clear();
+            ex_zd_encode(s, &mut ours).unwrap();
+            svb::encode_exzd_into(s, &mut theirs);
+            assert_eq!(ours, theirs, "{what} len {}", s.len());
+        };
+        for len in LENGTHS.into_iter().filter(|&l| l > 0) {
+            for (name, s) in shapes(&mut rng, len) {
+                check(&s, &name);
+            }
+            // Exceptions at every density, and q > 0 with exceptions.
+            for (rate, shift) in [(1u32, 0u32), (10, 0), (50, 0), (95, 0), (10, 3), (50, 5)] {
+                let mut x = 0i16;
+                let s: Vec<i16> = (0..len)
+                    .map(|_| {
+                        let step = if rng.random_range(0..100) < rate {
+                            rng.random_range(-20_000i16..=20_000)
+                        } else {
+                            rng.random_range(-60i16..=60)
+                        };
+                        x = x.wrapping_add(step);
+                        (x >> shift) << shift
+                    })
+                    .collect();
+                check(&s, &format!("spiky {rate}% q{shift}"));
+            }
+            check(&vec![0; len], "zeros");
         }
     }
 
