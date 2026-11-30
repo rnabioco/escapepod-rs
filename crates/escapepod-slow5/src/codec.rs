@@ -280,6 +280,39 @@ const KEY_BYTES: [u8; 256] = {
     t
 };
 
+/// Data bytes the key stream of `n` values declares (`keys.len() == ceil(n/4)`).
+/// The reference is a `KEY_BYTES` lookup per key byte (`svb_zd_data_len_ref`);
+/// this sums eight key bytes at a time with SWAR adds, which is what keeps the
+/// length check from costing a third of the decode.
+fn svb_zd_data_len(keys: &[u8], n: usize) -> usize {
+    let full = n / 4;
+    let (whole, tail) = keys.split_at(full);
+    const M2: u64 = 0x3333_3333_3333_3333;
+    const M4: u64 = 0x0f0f_0f0f_0f0f_0f0f;
+    let (words, rest) = whole.as_chunks::<8>();
+    let mut total = 4 * full;
+    for w in words {
+        let x = u64::from_le_bytes(*w);
+        // Per nibble: sum of its two 2-bit codes (0..=6).
+        let s = (x & M2) + ((x >> 2) & M2);
+        // Per byte: sum of its four codes (0..=12).
+        let b = (s & M4) + ((s >> 4) & M4);
+        // Horizontal byte sum (at most 96, so no carry crosses a byte).
+        total += (b.wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+    }
+    for &k in rest {
+        total += KEY_BYTES[k as usize] as usize - 4;
+    }
+    if let Some(&k) = tail.first() {
+        // Partial final key byte: only the low `n % 4` codes are values.
+        let m = n % 4;
+        let k = k & ((1u16 << (2 * m)) - 1) as u8;
+        // The masked-off codes read as 0 and would count 1 byte each.
+        total += KEY_BYTES[k as usize] as usize - (4 - m);
+    }
+    total
+}
+
 /// Encode `s` as svb-zd (`[u32 n][keys][data]`), appending to `out`.
 pub fn svb_zd_encode(s: &[i16], out: &mut Vec<u8>) -> Result<()> {
     let n = u32::try_from(s.len()).map_err(|_| codec_err("signal longer than u32::MAX samples"))?;
@@ -313,19 +346,7 @@ pub fn svb_zd_decode(data: &[u8], out: &mut Vec<i16>) -> Result<()> {
             payload.len()
         )));
     }
-    let (key_bytes, _) = payload.split_at(keys);
-    let mut data_len = 0usize;
-    for (i, &k) in key_bytes.iter().enumerate() {
-        let k = if (i + 1) * 4 > n {
-            // Partial final key byte: only the low `n % 4` codes are values.
-            k & ((1u16 << (2 * (n - i * 4))) - 1) as u8
-        } else {
-            k
-        };
-        // A masked-off code reads as 0 and would count 1 byte; subtract it.
-        let pad = ((i + 1) * 4).saturating_sub(n);
-        data_len += KEY_BYTES[k as usize] as usize - pad;
-    }
+    let data_len = svb_zd_data_len(&payload[..keys], n);
     if keys + data_len != payload.len() {
         return Err(codec_err(format!(
             "svb-zd payload length {} disagrees with its key stream ({} expected)",
@@ -534,6 +555,38 @@ mod tests {
                 ex_zd_encode(&s, &mut enc).unwrap();
                 ex_zd_decode(&enc, &mut scratch, &mut dec).unwrap();
                 assert_eq!(dec, s, "{name} len {len}");
+            }
+        }
+    }
+
+    /// The per-byte lookup `svb_zd_data_len` replaced.
+    fn svb_zd_data_len_ref(keys: &[u8], n: usize) -> usize {
+        let mut data_len = 0usize;
+        for (i, &k) in keys.iter().enumerate() {
+            let k = if (i + 1) * 4 > n {
+                k & ((1u16 << (2 * (n - i * 4))) - 1) as u8
+            } else {
+                k
+            };
+            let pad = ((i + 1) * 4).saturating_sub(n);
+            data_len += KEY_BYTES[k as usize] as usize - pad;
+        }
+        data_len
+    }
+
+    #[test]
+    fn svb_zd_data_len_matches_reference() {
+        let mut rng = StdRng::seed_from_u64(0xda7a);
+        for n in (0..200usize).chain([1023, 1024, 1025, 4097, 100_003]) {
+            for fill in [None, Some(0u8), Some(0xff), Some(0x55), Some(0xaa)] {
+                let keys: Vec<u8> = (0..n.div_ceil(4))
+                    .map(|_| fill.unwrap_or_else(|| rng.random()))
+                    .collect();
+                assert_eq!(
+                    svb_zd_data_len(&keys, n),
+                    svb_zd_data_len_ref(&keys, n),
+                    "n {n} fill {fill:?}"
+                );
             }
         }
     }
