@@ -192,12 +192,13 @@ impl Default for BandingAlgo {
 
 /// Revision of the banded-DP refinement.
 ///
-/// `Legacy` reproduces the behaviour before rnabioco/escapepod-rs#546: the
-/// dwell-penalty DP decided "no valid transition" by comparing an *absolute*
-/// cumulative score to a constant, so once a path's squared error passed that
-/// constant every base fell back to "stay" and the whole map slid toward the
-/// read start. Kept selectable so models trained on that frame can keep
-/// predicting in it; new work should use `Current`.
+/// **`Legacy` is wrong and exists only so tests can prove they detect it.** It
+/// reproduces the behaviour before rnabioco/escapepod-rs#546: the dwell-penalty
+/// DP decided "no valid transition" by comparing an *absolute* cumulative score
+/// to a constant, so once a path's squared error passed that constant every
+/// base fell back to "stay" and the whole map slid toward the read start, and
+/// the preset used a per-read dwell target that penalised nearly every base.
+/// Do not select it in production code, and do not expose it to users.
 ///
 /// The revision governs the whole preset, not just the DP's invalid-transition
 /// test: build settings with
@@ -206,7 +207,8 @@ impl Default for BandingAlgo {
 /// DP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RefineRevision {
-    /// Pre-#546 behaviour.
+    /// Pre-#546 behaviour. Known wrong; for regression tests only.
+    #[doc(hidden)]
     Legacy,
     /// Corrected invalid-transition test (the default).
     #[default]
