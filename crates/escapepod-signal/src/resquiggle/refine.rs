@@ -5,9 +5,9 @@
 
 use anyhow::Result;
 
-use super::adaptive_dp::adaptive_banded_dp;
+use super::adaptive_dp::adaptive_banded_dp_with_revision;
 use super::bands::Band;
-use super::dp::banded_dp;
+use super::dp::banded_dp_with_revision;
 use super::rescale::{rescale, rough_rescale};
 use super::types::{BandingAlgo, RefineAlgo, RefineSettings};
 
@@ -176,22 +176,24 @@ fn refinement_step(
             band.convert_to_sequence_band(settings.adjust_band_min_size)?;
 
             // Banded DP
-            banded_dp(
+            banded_dp_with_revision(
                 signal_trimmed,
                 expected_levels,
                 &band,
                 &settings.refinement_algo,
+                settings.revision,
             )
         }
         BandingAlgo::Adaptive { bandwidth, x_drop } => {
             // Adaptive banding uses the initial map directly
-            adaptive_banded_dp(
+            adaptive_banded_dp_with_revision(
                 signal_trimmed,
                 expected_levels,
                 *bandwidth,
                 &map_zeroed,
                 &settings.refinement_algo,
                 *x_drop,
+                settings.revision,
             )
         }
     };
@@ -324,6 +326,7 @@ mod tests {
         let map: Vec<usize> = (0..=n_bases).map(|i| i * samples_per_base).collect();
 
         let settings = RefineSettings {
+            revision: Default::default(),
             refinement_algo: RefineAlgo::Viterbi,
             n_refinement_iters: 0, // just 1 DP pass, no rescale
             half_bandwidth: 3,
@@ -377,6 +380,7 @@ mod tests {
         let map: Vec<usize> = (0..=n_bases).map(|i| i * samples_per_base).collect();
 
         let settings = RefineSettings {
+            revision: Default::default(),
             refinement_algo: RefineAlgo::DwellPenalty {
                 target: 0.0, // auto
                 weight: 0.5,
@@ -425,6 +429,7 @@ mod tests {
         let map: Vec<usize> = (0..=n_bases).map(|i| i * samples_per_base).collect();
 
         let settings = RefineSettings {
+            revision: Default::default(),
             refinement_algo: RefineAlgo::Viterbi,
             n_refinement_iters: 2,
             half_bandwidth: 5,

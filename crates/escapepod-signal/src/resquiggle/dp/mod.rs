@@ -17,7 +17,7 @@ mod fill_simd;
 mod traceback;
 
 use super::bands::Band;
-use super::types::RefineAlgo;
+use super::types::{RefineAlgo, RefineRevision};
 
 use buffers::StepBuffers;
 use fill::{build_dwell_penalty_table, dp_step_with_dwell_penalty, forward_pass};
@@ -45,9 +45,14 @@ pub(super) struct DpContext {
 }
 
 impl DpContext {
-    /// Build a context from the refinement algorithm and maximum expected bandwidth.
-    pub(super) fn new(method: &RefineAlgo, max_bandwidth: usize) -> Self {
-        match method {
+    /// Build a context from the refinement algorithm, maximum expected
+    /// bandwidth and DP revision.
+    pub(super) fn with_revision(
+        method: &RefineAlgo,
+        max_bandwidth: usize,
+        revision: RefineRevision,
+    ) -> Self {
+        let mut ctx = match method {
             RefineAlgo::DwellPenalty { target, weight } => Self {
                 penalty_table: Some(build_dwell_penalty_table(*target, *weight)),
                 dwell_target: *target,
@@ -62,7 +67,11 @@ impl DpContext {
                 viterbi_buf: ViterbiBuffers::new(max_bandwidth),
                 step_buf: None,
             },
+        };
+        if let Some(buf) = ctx.step_buf.as_mut() {
+            buf.legacy_invalid = revision == RefineRevision::Legacy;
         }
+        ctx
     }
 
     /// Execute one DP step, dispatching to the correct implementation.
@@ -115,6 +124,17 @@ pub fn score(expected: f32, measured: f32) -> f32 {
 /// path\[i\] is the signal position where base i starts, and path\[last\]
 /// is the end of the last base.
 pub fn banded_dp(signal: &[f32], levels: &[f32], band: &Band, method: &RefineAlgo) -> Vec<usize> {
+    banded_dp_with_revision(signal, levels, band, method, RefineRevision::Current)
+}
+
+/// [`banded_dp`] under an explicit [`RefineRevision`].
+pub fn banded_dp_with_revision(
+    signal: &[f32],
+    levels: &[f32],
+    band: &Band,
+    method: &RefineAlgo,
+    revision: RefineRevision,
+) -> Vec<usize> {
     // Build base offsets for flattened score array
     let mut base_offsets = Vec::with_capacity(band.len() + 1);
     base_offsets.push(0);
@@ -131,7 +151,7 @@ pub fn banded_dp(signal: &[f32], levels: &[f32], band: &Band, method: &RefineAlg
     let mut all_scores = vec![f32::INFINITY; band_len];
     let mut traceback = vec![0i32; band_len];
 
-    let mut ctx = DpContext::new(method, max_bandwidth);
+    let mut ctx = DpContext::with_revision(method, max_bandwidth, revision);
 
     forward_pass(
         &mut all_scores,
@@ -400,6 +420,98 @@ mod tests {
         for i in band_width..scores.len() {
             assert_eq!(scores[i], 0.0);
         }
+    }
+
+    /// rnabioco/escapepod-rs#546: the DP's decisions must not depend on how
+    /// large the cumulative scores already are.
+    ///
+    /// The step compared an *absolute* score against `INVALID_PENALTY` (100) to
+    /// decide "no valid transition", while the sentinel itself is written
+    /// *relative* to the previous column. So once a path's total squared error
+    /// passed 100 (a handful of bases in), every base took the "stay" fallback
+    /// and the whole map slid. Adding a constant to every previous score is the
+    /// minimal statement of the property: it shifts every candidate equally and
+    /// must change nothing but the scores' offset.
+    fn run_step(prev: &[f32], legacy: bool) -> (Vec<f32>, Vec<i32>) {
+        let len = 40;
+        // Deterministic, nontrivial signal around the level, so several
+        // dwells compete and the winner varies along the band.
+        let mut state = 0x9E37_79B9u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let level = 0.5f32;
+        let signal: Vec<f32> = (0..len).map(|_| level + 2.0 * (next() - 0.5)).collect();
+        let (target, weight) = (4.0f32, 0.5f32);
+        let table = build_dwell_penalty_table(target, weight);
+        let mut buf = StepBuffers::new(len);
+        buf.legacy_invalid = legacy;
+        let mut scores = vec![0.0f32; len];
+        let mut tb = vec![0i32; len];
+        dp_step_with_dwell_penalty(
+            &mut scores,
+            &mut tb,
+            prev,
+            level,
+            &signal,
+            3,
+            &table,
+            target,
+            weight,
+            &mut buf,
+        );
+        (scores, tb)
+    }
+
+    #[test]
+    fn dp_step_is_invariant_to_the_cumulative_score_offset() {
+        let mut state = 0x1234_5678u32;
+        let base: Vec<f32> = (0..40)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                i as f32 * 0.4 + (state >> 8) as f32 / (1u32 << 24) as f32
+            })
+            .collect();
+
+        let (s0, tb0) = run_step(&base, false);
+        for offset in [150.0f32, 1_000.0, 50_000.0] {
+            let shifted: Vec<f32> = base.iter().map(|v| v + offset).collect();
+            let (s1, tb1) = run_step(&shifted, false);
+            assert_eq!(
+                tb0, tb1,
+                "traceback changed when every previous score moved by {offset}: \
+                 the invalid-transition test is reading absolute scores again (#546)"
+            );
+            for (a, b) in s0.iter().zip(&s1) {
+                // f32 at 5e4 carries ~4e-3 of rounding; the offset itself must
+                // come through, not a fallback's different arithmetic.
+                assert!(
+                    (b - a - offset).abs() < 0.05 + offset * 1e-6,
+                    "score {a} became {b} at offset {offset}"
+                );
+            }
+        }
+    }
+
+    /// The legacy flag must still reproduce the old absolute test, and that
+    /// test must be *detectably wrong*: if this ever passes the invariance
+    /// above, the guard is not measuring what it claims.
+    #[test]
+    fn legacy_invalid_test_is_offset_dependent() {
+        let base: Vec<f32> = (0..40).map(|i| i as f32 * 0.4).collect();
+        let shifted: Vec<f32> = base.iter().map(|v| v + 1_000.0).collect();
+        let (_, tb_small) = run_step(&base, true);
+        let (_, tb_big) = run_step(&shifted, true);
+        assert_ne!(
+            tb_small, tb_big,
+            "legacy mode no longer depends on the absolute score; the #546 \
+             reproduction (and this guard's premise) is gone"
+        );
     }
 
     #[test]

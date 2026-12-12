@@ -251,6 +251,9 @@ fn run_resquiggle(args: ResquiggleRunArgs) -> anyhow::Result<()> {
         rough_rescale_algo: RoughRescaleAlgo::default(),
         normalize_levels: args.normalize == Some(NormalizeMode::Mad),
         banding_algo: banding,
+        // The relative "no valid transition" test (#546). The dwell target stays
+        // whatever --dwell-target says (0 = per read), as it always was here.
+        revision: Default::default(),
     };
 
     // --- Phase 1: Load kmer table ---

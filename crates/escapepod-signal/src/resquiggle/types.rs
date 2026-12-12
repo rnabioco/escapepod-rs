@@ -190,9 +190,34 @@ impl Default for BandingAlgo {
     }
 }
 
+/// Revision of the banded-DP refinement.
+///
+/// `Legacy` reproduces the behaviour before rnabioco/escapepod-rs#546: the
+/// dwell-penalty DP decided "no valid transition" by comparing an *absolute*
+/// cumulative score to a constant, so once a path's squared error passed that
+/// constant every base fell back to "stay" and the whole map slid toward the
+/// read start. Kept selectable so models trained on that frame can keep
+/// predicting in it; new work should use `Current`.
+///
+/// The revision governs the whole preset, not just the DP's invalid-transition
+/// test: build settings with
+/// [`RefineSettings::move_table_refinement_with_revision`] so the dwell target
+/// moves with it. Assigning `RefineSettings::revision` alone changes only the
+/// DP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RefineRevision {
+    /// Pre-#546 behaviour.
+    Legacy,
+    /// Corrected invalid-transition test (the default).
+    #[default]
+    Current,
+}
+
 /// Settings for the refinement pipeline.
 #[derive(Debug, Clone)]
 pub struct RefineSettings {
+    /// DP revision; see [`RefineRevision`].
+    pub revision: RefineRevision,
     /// Algorithm used for mapping refinement.
     pub refinement_algo: RefineAlgo,
     /// Number of refinement iterations.
@@ -214,6 +239,7 @@ pub struct RefineSettings {
 impl Default for RefineSettings {
     fn default() -> Self {
         Self {
+            revision: RefineRevision::default(),
             refinement_algo: RefineAlgo::default(),
             n_refinement_iters: 2,
             half_bandwidth: 5,
@@ -227,27 +253,34 @@ impl Default for RefineSettings {
 }
 
 impl RefineSettings {
-    /// The refinement configuration for a basecaller move table: fixed banding,
-    /// a least-squares rough rescale over the 0.05–0.95 quantiles clipped 10
-    /// bases with `use_base_center`, a Theil-Sen inter-iteration rescale over
-    /// at most 200 points, level normalization off, and the asymmetric dwell
-    /// penalty at weight 0.5 with a **per-read** target.
+    /// The refinement configuration for a basecaller move table, at the
+    /// current [`RefineRevision`]: fixed banding, a least-squares rough
+    /// rescale over the 0.05–0.95 quantiles clipped 10 bases with
+    /// `use_base_center`, a Theil-Sen inter-iteration rescale over at most 200
+    /// points, level normalization off, and the asymmetric dwell penalty at
+    /// weight 0.5 with a **fixed target of 4** ([`Self::MOVE_TABLE_DWELL_TARGET`]),
+    /// which is Remora's own default (`target 4, limit 3, weight 0.5`).
     ///
     /// This exists because it was written twice — once in escapepod's own
     /// Python binding and once in a downstream Rust consumer — with a comment
-    /// on each saying it matched the other. One field drifted anyway
-    /// (`dwell_target`: a fixed `4.0` against the per-read resolution), and the
-    /// two paths refined the same reads to different boundaries for four
-    /// releases. A settings block that two callers must agree on bit-for-bit is
-    /// a value, not a convention; this is that value.
+    /// on each saying it matched the other, and one field drifted anyway. A
+    /// settings block that two callers must agree on bit-for-bit is a value,
+    /// not a convention; this is that value.
     ///
-    /// The dwell target is [`RefineAlgo::PER_READ_DWELL_TARGET`], the sentinel
-    /// `0.0` that
-    /// [`refine_signal_map`](super::refine::refine_signal_map) replaces with
-    /// the median dwell of the read's own input map. A constant target only
-    /// ever suits one chemistry at one translocation rate, and the penalty is
-    /// asymmetric, so guessing low is not a soft error: it drags boundaries
-    /// toward dwells the pore never produced.
+    /// # Why the target is 4 and not the read's median dwell
+    ///
+    /// The penalty is asymmetric: quadratic *below* the target, logarithmic
+    /// above. A target of 4 therefore penalises only dwells under ~4 samples —
+    /// the pathological ones. A per-read target equal to the median dwell
+    /// (~30 samples for RNA004) instead penalises *nearly every base* by up to
+    /// `0.5 * 30^2`, which swamps the squared-error scores and pulls boundaries
+    /// toward the median dwell. Measured on 180 real yeast tRNA reads (RNA004,
+    /// registration = Pearson r of per-base mean signal against expected level,
+    /// at lag 0): Remora's DP 0.948; this DP with target 4 0.949; this DP with
+    /// the per-read target 0.730. The per-read target was introduced while the
+    /// absolute-sentinel bug of #546 was live, which made every target look
+    /// broken and hid this. [`RefineSettings::move_table_refinement_with_revision`]
+    /// with [`RefineRevision::Legacy`] still resolves the per-read target.
     ///
     /// `seed` is the Theil-Sen subsample seed — pass `Some(_)` for
     /// reproducible features, `None` to sample unseeded.
@@ -260,16 +293,37 @@ impl RefineSettings {
     /// let settings = RefineSettings::move_table_refinement(5, 2, Some(0));
     /// assert_eq!(
     ///     settings.refinement_algo,
-    ///     RefineAlgo::DwellPenalty {
-    ///         target: RefineAlgo::PER_READ_DWELL_TARGET,
-    ///         weight: 0.5,
-    ///     }
+    ///     RefineAlgo::DwellPenalty { target: 4.0, weight: 0.5 }
     /// );
     /// ```
     pub fn move_table_refinement(half_bandwidth: usize, n_iters: usize, seed: Option<u64>) -> Self {
+        Self::move_table_refinement_with_revision(
+            half_bandwidth,
+            n_iters,
+            seed,
+            RefineRevision::Current,
+        )
+    }
+
+    /// [`move_table_refinement`](Self::move_table_refinement) at an explicit
+    /// [`RefineRevision`]. `Legacy` reproduces the pre-#546 behaviour whole:
+    /// the absolute invalid-transition test **and** the per-read dwell target
+    /// ([`RefineAlgo::PER_READ_DWELL_TARGET`]), because a consumer pinned to
+    /// the old frame needs both to land on the old boundaries.
+    pub fn move_table_refinement_with_revision(
+        half_bandwidth: usize,
+        n_iters: usize,
+        seed: Option<u64>,
+        revision: RefineRevision,
+    ) -> Self {
+        let target = match revision {
+            RefineRevision::Legacy => RefineAlgo::PER_READ_DWELL_TARGET,
+            RefineRevision::Current => Self::MOVE_TABLE_DWELL_TARGET,
+        };
         Self {
+            revision,
             refinement_algo: RefineAlgo::DwellPenalty {
-                target: RefineAlgo::PER_READ_DWELL_TARGET,
+                target,
                 weight: Self::MOVE_TABLE_DWELL_WEIGHT,
             },
             n_refinement_iters: n_iters,
@@ -289,6 +343,10 @@ impl RefineSettings {
             banding_algo: BandingAlgo::Fixed,
         }
     }
+
+    /// Dwell target carried by [`RefineSettings::move_table_refinement`] at
+    /// [`RefineRevision::Current`]: Remora's default, see there for why.
+    pub const MOVE_TABLE_DWELL_TARGET: f32 = 4.0;
 
     /// Dwell-penalty weight carried by [`RefineSettings::move_table_refinement`].
     pub const MOVE_TABLE_DWELL_WEIGHT: f32 = 0.5;

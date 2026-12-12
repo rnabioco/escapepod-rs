@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Banded-DP refinement slid the whole base-to-signal map toward the read start** (#546). The dwell-penalty DP decided "no valid transition" by comparing an *absolute* cumulative score to `INVALID_PENALTY` (100), while the sentinel itself is written relative to the previous column. Once a path's cumulative squared error passed 100 (a few bases in), every base took the "stay" fallback and the map relabelled by `half_bandwidth` bases at `scale_iters=0` and twice that at the default, cramming the first bases into 1-sample dwells. The test is now "no candidate won" (traceback unset), matching Remora, whose 100 is only the relative starting sentinel. Affects `RefineSettings::move_table_refinement`, `escpod classify` on `waveform_model` bundles, and leech via `refine_signal_map`.
+- **The `move_table_refinement` preset's dwell target is now a fixed 4 (Remora's default), not the read's median dwell** (#546). The dwell penalty is quadratic *below* the target, so a per-read target of ~30 samples (RNA004) penalised nearly every base by up to `0.5 * 30^2` and pulled boundaries toward the median dwell. Measured on 180 real yeast tRNA reads (RNA004 9-mer table), registration = Pearson r of per-base mean signal against expected level at lag 0: move table 0.15; Remora's DP 0.948; this DP with target 4 0.949; with the per-read target 0.730. The per-read target was introduced while the sentinel bug was live, which made every target look broken and hid this.
+- **Both changes alter the frame; this is a preprocessing revision, not a routine bump.** A model trained on refined corpora from before this fix may have learned the shifted frame. `RefineRevision::Legacy` reproduces the old behaviour whole (absolute test **and** per-read target) for at least one release.
+
+### Added
+
+- **`RefineRevision::{Current, Legacy}`** on `RefineSettings` and `RefineParams`, `RefineSettings::move_table_refinement_with_revision`, and `revision="current"|"legacy"` on Python `refine_signal_map`. leech should record a `refine_revision` key and move its `escapepod` floor and `rust/Cargo.toml` tag together.
+- **`ProcessedRead::refined`** reports whether `process_read` actually refined the map; `refine_map` used to fall back to the move-table map silently.
+- **Regression guards**, none of which can self-skip: `escapepod-classify/tests/refine_registration.rs` (registration on the committed tRNA fixture: current at lag 0 and clearly above both the move table and legacy), `escapepod-signal/tests/test_refine_exact_map.rs` (exact maps stay put, in DNA and RNA signal orientation and with long RNA004-like dwells), and `dp::tests::dp_step_is_invariant_to_the_cumulative_score_offset`. Diagnostics for re-measuring on real data: `escapepod-classify` example `registration_546` (BAM + POD5 + k-mer table) and `escapepod-signal` example `refine_ablation_546` (dwell-penalty ablation).
+
 ## 0.35.0 (2026-11-30)
 
 ### Added

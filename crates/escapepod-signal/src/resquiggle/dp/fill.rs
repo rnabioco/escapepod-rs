@@ -438,6 +438,7 @@ fn dp_step_with_dwell_penalty_with_backend(
     backend: DpBackend,
 ) {
     let len = current_scores.len();
+    let legacy_invalid = buf.legacy_invalid;
     buf.prepare(len);
 
     // Bound the inner loop: the quadratic-penalty region runs only `0..target`
@@ -574,7 +575,12 @@ fn dp_step_with_dwell_penalty_with_backend(
         }
 
         // Fallback: if no valid transition from previous base was found, stay
-        if best_score >= INVALID_PENALTY && band_pos > 0 {
+        let invalid = if legacy_invalid {
+            best_score >= INVALID_PENALTY
+        } else {
+            best_tb < 0
+        };
+        if invalid && band_pos > 0 {
             best_score =
                 current_scores[band_pos - 1] + score(current_level, current_signal[band_pos]);
             best_tb = current_traceback[band_pos - 1] + 1;
@@ -675,7 +681,7 @@ fn dp_step_with_dwell_penalty_reference(
             }
         }
 
-        if current_scores[band_pos] >= INVALID_PENALTY && band_pos > 0 {
+        if current_traceback[band_pos] < 0 && band_pos > 0 {
             current_scores[band_pos] =
                 current_scores[band_pos - 1] + score(current_level, current_signal[band_pos]);
             current_traceback[band_pos] = current_traceback[band_pos - 1] + 1;
@@ -793,7 +799,7 @@ fn dp_step_with_dwell_penalty_prefix_scalar(
             }
         }
 
-        if current_scores[band_pos] >= INVALID_PENALTY && band_pos > 0 {
+        if current_traceback[band_pos] < 0 && band_pos > 0 {
             current_scores[band_pos] =
                 current_scores[band_pos - 1] + score(current_level, current_signal[band_pos]);
             current_traceback[band_pos] = current_traceback[band_pos - 1] + 1;

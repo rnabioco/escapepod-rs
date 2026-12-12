@@ -8,7 +8,7 @@
 
 use super::bands::Band;
 use super::dp::{DpContext, banded_traceback};
-use super::types::RefineAlgo;
+use super::types::{RefineAlgo, RefineRevision};
 
 /// Run adaptive banded DP.
 ///
@@ -30,6 +30,27 @@ pub fn adaptive_banded_dp(
     initial_map: &[usize],
     method: &RefineAlgo,
     x_drop: Option<f32>,
+) -> Vec<usize> {
+    adaptive_banded_dp_with_revision(
+        signal,
+        levels,
+        bandwidth,
+        initial_map,
+        method,
+        x_drop,
+        RefineRevision::Current,
+    )
+}
+
+/// [`adaptive_banded_dp`] under an explicit [`RefineRevision`].
+pub fn adaptive_banded_dp_with_revision(
+    signal: &[f32],
+    levels: &[f32],
+    bandwidth: usize,
+    initial_map: &[usize],
+    method: &RefineAlgo,
+    x_drop: Option<f32>,
+    revision: RefineRevision,
 ) -> Vec<usize> {
     let n_bases = levels.len();
     let signal_len = signal.len();
@@ -63,7 +84,7 @@ pub fn adaptive_banded_dp(
     let mut best_min_score = f32::INFINITY;
 
     // DP context: owns penalty tables and scratch buffers
-    let mut ctx = DpContext::new(method, max_bw);
+    let mut ctx = DpContext::with_revision(method, max_bw, revision);
 
     // --- First base ---
     // Band for base 0: centered around initial_map midpoint, starts at 0

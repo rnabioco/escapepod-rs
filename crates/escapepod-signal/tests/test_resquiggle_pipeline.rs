@@ -81,6 +81,7 @@ fn pipeline_adaptive_banding_recovers_boundaries() {
     let map = uniform_map(levels.len(), samples_per_base);
 
     let settings = RefineSettings {
+        revision: Default::default(),
         refinement_algo: RefineAlgo::Viterbi,
         banding_algo: BandingAlgo::Adaptive {
             bandwidth: 10,

@@ -26,5 +26,6 @@ pub use refine::{
     RefinementResult, calculate_initial_scaling, refine_signal_map, reverse_query_to_signal_map,
 };
 pub use types::{
-    BandingAlgo, RefineAlgo, RefineSettings, RescaleAlgo, RescaleFilterParams, RoughRescaleAlgo,
+    BandingAlgo, RefineAlgo, RefineRevision, RefineSettings, RescaleAlgo, RescaleFilterParams,
+    RoughRescaleAlgo,
 };
