@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.36.0 (2026-12-12)
+
 ### Fixed
 
 - **Banded-DP refinement slid the whole base-to-signal map toward the read start** (#546). The dwell-penalty DP decided "no valid transition" by comparing an *absolute* cumulative score to `INVALID_PENALTY` (100), while the sentinel itself is written relative to the previous column. Once a path's cumulative squared error passed 100 (a few bases in), every base took the "stay" fallback and the map relabelled by `half_bandwidth` bases at `scale_iters=0` and twice that at the default, cramming the first bases into 1-sample dwells. The test is now "no candidate won" (traceback unset), matching Remora, whose 100 is only the relative starting sentinel. Affects `RefineSettings::move_table_refinement`, `escpod classify` on `waveform_model` bundles, and leech via `refine_signal_map`.
