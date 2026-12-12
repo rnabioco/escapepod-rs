@@ -93,11 +93,6 @@ yeast tRNA reads, registration (Pearson r of per-base mean signal against the
 expected level) is 0.949 at target 4 and 0.730 at a per-read median target
 (#546).
 
-`revision="legacy"` reproduces escapepod before that fix — the per-read target
-and the absolute "no valid transition" test that slid the map. Use it only to
-compare against a model trained on corpora refined by an older release; maps from
-the two revisions are not interchangeable.
-
 The return value is `(refined_seq_to_signal_map, scale, shift, drift)`. The
 rescale parameters are returned **for inspection**; applying them is your
 decision, and the refined map is not rescaled for you. They would be applied
