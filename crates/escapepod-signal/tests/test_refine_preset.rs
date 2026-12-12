@@ -7,11 +7,12 @@
 //! drifted in `dwell_target` anyway (a fixed `4.0` against the per-read
 //! resolution), so the same reads refined to different boundaries for four
 //! releases. The field-by-field test below is the thing that stops the next
-//! drift; the dwell-target test pins the specific field that drifted.
+//! drift; the dwell-target tests pin the specific field that drifted and the
+//! value it was measured to need (#546).
 
 use escapepod_signal::resquiggle::{
-    BandingAlgo, RefineAlgo, RefineSettings, RescaleAlgo, RescaleFilterParams, RoughRescaleAlgo,
-    refine_signal_map,
+    BandingAlgo, RefineAlgo, RefineRevision, RefineSettings, RescaleAlgo, RescaleFilterParams,
+    RoughRescaleAlgo, refine_signal_map,
 };
 
 /// Synthetic signal: base `i` emits `dwells[i]` samples at its level plus
@@ -65,17 +66,33 @@ fn rna004_like_read() -> (Vec<f32>, Vec<f32>, Vec<usize>) {
 fn move_table_refinement_pins_every_field() {
     let s = RefineSettings::move_table_refinement(7, 3, Some(42));
 
-    // The dwell target is per-read, NOT a constant. This is the field that
-    // drifted; a `4.0` here silently corrupted every level-derived feature in
-    // a production corpus.
+    // The dwell target is Remora's fixed 4, NOT the read's median dwell. A
+    // per-read target (~30 samples on RNA004) penalises nearly every base and
+    // cost 0.2 of registration on real reads (0.73 against 0.95, #546); see
+    // `move_table_refinement`'s doc and `escapepod-classify`'s
+    // `refine_registration` test.
     assert_eq!(
         s.refinement_algo,
+        RefineAlgo::DwellPenalty {
+            target: 4.0,
+            weight: 0.5,
+        },
+    );
+    assert_eq!(RefineSettings::MOVE_TABLE_DWELL_TARGET, 4.0);
+    assert_eq!(s.revision, RefineRevision::Current);
+    assert_eq!(RefineAlgo::PER_READ_DWELL_TARGET, 0.0);
+    // Legacy keeps the per-read target so a consumer on the old frame lands on
+    // the old boundaries.
+    let legacy =
+        RefineSettings::move_table_refinement_with_revision(7, 3, Some(42), RefineRevision::Legacy);
+    assert_eq!(legacy.revision, RefineRevision::Legacy);
+    assert_eq!(
+        legacy.refinement_algo,
         RefineAlgo::DwellPenalty {
             target: RefineAlgo::PER_READ_DWELL_TARGET,
             weight: 0.5,
         },
     );
-    assert_eq!(RefineAlgo::PER_READ_DWELL_TARGET, 0.0);
     assert_eq!(RefineSettings::MOVE_TABLE_DWELL_WEIGHT, 0.5);
 
     // Arguments are threaded through, not ignored.
@@ -141,64 +158,71 @@ fn move_table_refinement_pins_every_field() {
 }
 
 #[test]
-fn preset_dwell_target_resolves_to_the_read_median_not_a_constant() {
+fn legacy_preset_dwell_target_resolves_to_the_read_median() {
     let (signal, levels, map) = rna004_like_read();
 
-    let preset = RefineSettings::move_table_refinement(5, 2, Some(0));
+    let preset =
+        RefineSettings::move_table_refinement_with_revision(5, 2, Some(0), RefineRevision::Legacy);
     let from_preset = refine_signal_map(&preset, &signal, &map, &levels, 1.0, 0.0).unwrap();
 
     // The input map is uniform at MEDIAN_DWELL samples/base, so that is its
-    // median dwell.
-    // Naming that target explicitly must reproduce the preset exactly — that
-    // is what "per-read target" means, stated as an observable.
+    // median dwell. Naming that target explicitly must reproduce the preset
+    // exactly — that is what "per-read target" means, stated as an observable.
     let explicit = RefineSettings {
         refinement_algo: RefineAlgo::DwellPenalty {
             target: MEDIAN_DWELL as f32,
             weight: 0.5,
         },
-        ..RefineSettings::move_table_refinement(5, 2, Some(0))
+        ..RefineSettings::move_table_refinement_with_revision(5, 2, Some(0), RefineRevision::Legacy)
     };
     let from_explicit = refine_signal_map(&explicit, &signal, &map, &levels, 1.0, 0.0).unwrap();
 
     assert_eq!(
         from_preset.seq_to_signal_map, from_explicit.seq_to_signal_map,
-        "preset did not resolve the dwell target from the read's own median dwell",
+        "legacy preset did not resolve the dwell target from the read's own median dwell",
     );
 }
 
 #[test]
-fn preset_disagrees_with_the_old_fixed_target_of_four() {
-    // The regression this PR exists for. RNA004 sits near 31 samples/base; a
-    // fixed target of 4.0 treats every base as ~8x too long, and because the
-    // penalty is asymmetric (quadratic below target, logarithmic above) it
-    // drags boundaries toward dwells the pore never produced.
-    //
-    // If someone restores `dwell_target = 4.0` as the preset's target, this
-    // test fails.
+fn current_preset_is_the_fixed_target_not_the_read_median() {
+    // RNA004 sits near 31 samples/base. The current preset must NOT resolve its
+    // target from that: it is Remora's fixed 4, and naming 4 explicitly must
+    // reproduce it. If someone restores a per-read target here this fails,
+    // which is the regression of #546's second half (registration 0.73
+    // against 0.95 on real tRNA reads).
     let (signal, levels, map) = rna004_like_read();
 
-    let preset = RefineSettings::move_table_refinement(5, 2, Some(0));
-    let from_preset = refine_signal_map(&preset, &signal, &map, &levels, 1.0, 0.0).unwrap();
+    let current = RefineSettings::move_table_refinement(5, 2, Some(0));
+    let from_current = refine_signal_map(&current, &signal, &map, &levels, 1.0, 0.0).unwrap();
 
-    let old_default = RefineSettings {
+    let explicit_four = RefineSettings {
         refinement_algo: RefineAlgo::DwellPenalty {
             target: 4.0,
             weight: 0.5,
         },
         ..RefineSettings::move_table_refinement(5, 2, Some(0))
     };
-    let from_old = refine_signal_map(&old_default, &signal, &map, &levels, 1.0, 0.0).unwrap();
+    let from_four = refine_signal_map(&explicit_four, &signal, &map, &levels, 1.0, 0.0).unwrap();
+    assert_eq!(
+        from_current.seq_to_signal_map, from_four.seq_to_signal_map,
+        "the current preset is not a fixed dwell target of 4",
+    );
 
+    let legacy =
+        RefineSettings::move_table_refinement_with_revision(5, 2, Some(0), RefineRevision::Legacy);
+    let from_legacy = refine_signal_map(&legacy, &signal, &map, &levels, 1.0, 0.0).unwrap();
     assert_ne!(
-        from_preset.seq_to_signal_map, from_old.seq_to_signal_map,
-        "a fixed dwell target of 4.0 produced the same map as the per-read \
-         target on a 31-samples/base read — either the preset regressed to a \
-         constant or the dwell penalty stopped reaching the DP",
+        from_current.seq_to_signal_map, from_legacy.seq_to_signal_map,
+        "current and legacy produced the same map on a 31-samples/base read — \
+         either the revisions collapsed or the dwell penalty stopped reaching the DP",
     );
 
     // Both maps must still be well-formed, so the difference above is a real
     // disagreement about boundaries rather than one path failing.
-    for m in [&from_preset.seq_to_signal_map, &from_old.seq_to_signal_map] {
+    for m in [
+        &from_current.seq_to_signal_map,
+        &from_legacy.seq_to_signal_map,
+    ] {
         assert_eq!(m.len(), levels.len() + 1);
         assert_eq!(m[0], 0);
         assert_eq!(*m.last().unwrap(), signal.len());

@@ -81,6 +81,9 @@ pub(super) struct StepBuffers {
     /// `i32`) that produced the current best score at each `band_pos`, or
     /// `-1` if nothing has beaten the sentinel yet.
     pub(super) cand_tb: Vec<i32>,
+    /// Reproduce the pre-#546 "no valid transition" test, an *absolute*
+    /// `score >= INVALID_PENALTY` compare. Off by default.
+    pub(super) legacy_invalid: bool,
 }
 
 impl StepBuffers {
@@ -92,6 +95,7 @@ impl StepBuffers {
             cum_sq_err: vec![0.0f64; capacity + 1],
             cand: vec![0.0f32; capacity],
             cand_tb: vec![0i32; capacity],
+            legacy_invalid: false,
         }
     }
 

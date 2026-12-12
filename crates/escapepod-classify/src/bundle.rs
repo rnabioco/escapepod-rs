@@ -1636,6 +1636,7 @@ fn waveform_spec(
             half_bandwidth: p.refine_half_bandwidth,
             scale_iters: p.refine_scale_iters as usize,
             seed: Some(sigchunk::DEFAULT_REFINE_SEED),
+            revision: escapepod_signal::resquiggle::RefineRevision::Current,
         });
 
     let positive_class = classes

@@ -70,7 +70,7 @@ use crate::features::{
     span_stats,
 };
 use crate::mapping::{CigarOp, ref_to_signal, seq_to_signal_from_moves};
-use crate::resquiggle::{RefineSettings, extract_levels, refine_signal_map};
+use crate::resquiggle::{RefineRevision, RefineSettings, extract_levels, refine_signal_map};
 use crate::segmentation::mad_normalize_robust;
 use crate::seq_encoding::{
     KmerContext, encode_signal_kmer, sequence_bases_with_context, sequence_to_int,
@@ -356,6 +356,9 @@ pub struct RefineParams {
     pub scale_iters: usize,
     /// Seed for the Theil-Sen subsample, so a long read refines reproducibly.
     pub seed: Option<u64>,
+    /// DP revision. [`RefineRevision::Current`] unless a consumer's model was
+    /// trained on the pre-#546 frame and must keep predicting in it.
+    pub revision: RefineRevision,
 }
 
 /// Fixed seed the reference implementations both use.
@@ -371,6 +374,7 @@ impl Default for RefineParams {
             half_bandwidth: 5,
             scale_iters: 2,
             seed: Some(DEFAULT_REFINE_SEED),
+            revision: RefineRevision::Current,
         }
     }
 }
@@ -444,6 +448,12 @@ pub struct ProcessedRead {
     /// Expected k-mer level per base of [`Self::sequence`], when the config
     /// supplied a level model.
     pub levels: Option<Vec<f64>>,
+    /// `true` only when refinement was requested *and* moved the map through
+    /// the DP. `false` means either it was not requested or it was skipped
+    /// (empty/mismatched levels, a negative or out-of-range boundary) or failed,
+    /// and `seq_to_sig` is still the move-table map. Callers that need a refined
+    /// frame must check this rather than assume it.
+    pub refined: bool,
 }
 
 impl ProcessedRead {
@@ -607,6 +617,7 @@ pub fn process_read(
     }
 
     let mut levels = None;
+    let mut refined = false;
     if let Some(lm) = cfg.levels {
         // Computed once and shared with `refine_map` below: that function used
         // to call `extract_levels_bytes` again internally, so the `HashMap<
@@ -615,7 +626,7 @@ pub fn process_read(
         let f64_levels = extract_levels_bytes(&sequence, &lm);
         if let Some(rp) = cfg.refine {
             let f32_levels: Vec<f32> = f64_levels.iter().map(|&v| v as f32).collect();
-            refine_map(&signal, &mut seq_to_sig, &f32_levels, &rp);
+            refined = refine_map(&signal, &mut seq_to_sig, &f32_levels, &rp);
         }
         // Extracted whether or not the boundaries moved: the residual channels
         // need them either way.
@@ -631,6 +642,7 @@ pub fn process_read(
         seq_to_sig,
         sequence,
         levels,
+        refined,
     })
 }
 
@@ -641,7 +653,7 @@ fn extract_levels_bytes(sequence: &[u8], lm: &LevelModel<'_>) -> Vec<f64> {
 }
 
 /// Refine `seq_to_sig` in place against the expected levels, leaving it
-/// untouched on any failure.
+/// untouched on any failure. Returns whether it was refined.
 ///
 /// The fitted (shift, scale, drift) is deliberately **discarded**: the caller's
 /// normalisation is one transform shared by every read, and re-applying a
@@ -649,30 +661,40 @@ fn extract_levels_bytes(sequence: &[u8], lm: &LevelModel<'_>) -> Vec<f64> {
 /// weakly identified — which destroys exactly the cross-read comparability the
 /// residual channels depend on (measured in leech: level-vs-expected
 /// correlation r = +0.72 keeping the read-wide gauge, +0.03 applying the fit).
-fn refine_map(signal: &[f32], seq_to_sig: &mut Vec<i64>, levels: &[f32], rp: &RefineParams) {
+fn refine_map(
+    signal: &[f32],
+    seq_to_sig: &mut Vec<i64>,
+    levels: &[f32],
+    rp: &RefineParams,
+) -> bool {
     if levels.is_empty() || seq_to_sig.len() != levels.len() + 1 {
-        return;
+        return false;
     }
     if seq_to_sig.iter().any(|&v| v < 0) {
-        return;
+        return false;
     }
     let map: Vec<usize> = seq_to_sig.iter().map(|&v| v as usize).collect();
     let last = *map.last().expect("len >= 2 checked by the caller");
     if last > signal.len() || map[0] >= last {
-        return;
+        return false;
     }
 
-    let settings =
-        RefineSettings::move_table_refinement(rp.half_bandwidth, rp.scale_iters, rp.seed);
+    let settings = RefineSettings::move_table_refinement_with_revision(
+        rp.half_bandwidth,
+        rp.scale_iters,
+        rp.seed,
+        rp.revision,
+    );
     // The signal is already normalised, so start from identity scaling and let
     // the rough rescale derive the level-matching transform.
     let Ok(result) = refine_signal_map(&settings, signal, &map, levels, 1.0, 0.0) else {
-        return;
+        return false;
     };
     if result.seq_to_signal_map.len() != seq_to_sig.len() {
-        return;
+        return false;
     }
     *seq_to_sig = result.seq_to_signal_map.iter().map(|&v| v as i64).collect();
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1179,6 +1201,7 @@ mod tests {
             seq_to_sig: vec![0, 2, 5, 6, 10],
             sequence: b"ACGT".to_vec(),
             levels: Some(vec![1.0, 2.0, 0.0, 4.0]),
+            refined: false,
         }
     }
 

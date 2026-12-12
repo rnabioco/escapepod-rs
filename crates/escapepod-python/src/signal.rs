@@ -13,7 +13,9 @@ use escapepod_signal::features::{
     MedianConvention, Normalization, SpanBounds, SpanConfig, SpanFill, SpanScratch, SpanStatsOut,
     span_stats,
 };
-use escapepod_signal::resquiggle::{KmerTable, RefineAlgo, RefineSettings, refine_signal_map};
+use escapepod_signal::resquiggle::{
+    KmerTable, RefineAlgo, RefineRevision, RefineSettings, refine_signal_map,
+};
 use escapepod_signal::segmentation;
 use rayon::prelude::*;
 
@@ -429,14 +431,18 @@ fn span_statistics_batch<'py>(
 /// refining a basecaller move table (fixed banding, least-squares rough rescale
 /// over the 0.05–0.95 quantiles clipped 10 bases, Theil-Sen inter-iteration
 /// rescale over at most 200 points, asymmetric dwell penalty at weight 0.5 with
-/// a per-read target). Rust callers that want the same refinement construct the
+/// a fixed target of 4, Remora's default). Rust callers that want the same refinement construct the
 /// same preset rather than transcribing its fields, because a transcription of
 /// this block previously drifted in `dwell_target` and the two paths refined
 /// the same reads to different boundaries.
 ///
-/// The dwell target is resolved **per read** from the median dwell of the input
-/// `seq_to_signal_map`, so it tracks the chemistry and translocation rate of
-/// the data instead of a constant. Pass `dwell_target`/`dwell_weight` only to
+/// The dwell target is a fixed 4 at `revision="current"`: the penalty only
+/// fires on dwells shorter than the target, so 4 touches only pathological
+/// ones. A per-read target (the median dwell, ~30 samples on RNA004) penalises
+/// nearly every base and cost 0.2 of registration on real reads (0.73 against
+/// 0.95, escapepod-rs#546). `revision="legacy"` reproduces the pre-#546
+/// behaviour whole (absolute invalid-transition test and per-read target) for
+/// models trained on that frame. Pass `dwell_target`/`dwell_weight` only to
 /// override the preset; `None` (the default) uses it.
 ///
 /// `signal` must already be normalized. Returns
@@ -463,6 +469,7 @@ fn span_statistics_batch<'py>(
         dwell_target = None,
         dwell_weight = None,
         seed = None,
+        revision = "current",
     )
 )]
 #[allow(clippy::too_many_arguments)]
@@ -476,8 +483,23 @@ fn py_refine_signal_map<'py>(
     dwell_target: Option<f32>,
     dwell_weight: Option<f32>,
     seed: Option<u64>,
+    revision: &str,
 ) -> PyResult<(Bound<'py, PyArray1<i64>>, f32, f32, f32)> {
-    let mut settings = RefineSettings::move_table_refinement(half_bandwidth, scale_iters, seed);
+    let revision = match revision {
+        "current" => RefineRevision::Current,
+        "legacy" => RefineRevision::Legacy,
+        other => {
+            return Err(value_err(format!(
+                "revision must be 'current' or 'legacy', got {other:?}"
+            )));
+        }
+    };
+    let mut settings = RefineSettings::move_table_refinement_with_revision(
+        half_bandwidth,
+        scale_iters,
+        seed,
+        revision,
+    );
     if dwell_target.is_some() || dwell_weight.is_some() {
         settings.refinement_algo = RefineAlgo::DwellPenalty {
             target: dwell_target.unwrap_or(RefineAlgo::PER_READ_DWELL_TARGET),

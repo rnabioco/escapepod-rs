@@ -532,6 +532,7 @@ def refine_signal_map(
     dwell_target: Optional[float] = None,
     dwell_weight: Optional[float] = None,
     seed: Optional[int] = None,
+    revision: str = "current",
 ) -> tuple[npt.NDArray[np.int64], float, float, float]: ...
 
 class Slow5Error(Exception):
