@@ -71,7 +71,7 @@ refined_map, scale, shift, drift = escapepod.refine_signal_map(
     expected_levels,
     half_bandwidth=5,      # DP band half-width
     scale_iters=2,         # rescale refinement iterations
-    dwell_target=None,     # None = per-read target from the input map's median dwell
+    dwell_target=None,     # None = the preset's fixed target of 4 (Remora's default)
     dwell_weight=None,     # None = the preset's 0.5
     seed=None,             # RNG seed for the Theil-Sen rescale sampling
 )
@@ -85,12 +85,18 @@ refinement build the same preset, so the two paths cannot drift apart.
 `dwell_target`/`dwell_weight` override the preset when set; leave them `None`
 to use it.
 
-The **dwell target is resolved per read** from the median dwell of the input
-`seq_to_signal_map`. A constant suits exactly one chemistry at one
-translocation rate — RNA004 at 130 bases/s and 4 kHz sits near 31
-samples/base — and because the penalty is asymmetric (quadratic below target,
-logarithmic above), a target set too low actively drags boundaries toward
-dwells the pore never produced.
+The **default dwell target is a fixed 4 samples**, Remora's default. The penalty
+is asymmetric — quadratic below the target, logarithmic above — so a target set
+near the median dwell (about 31 samples/base on RNA004) penalises almost every
+base and drags boundaries toward dwells the pore never produced. On 180 real
+yeast tRNA reads, registration (Pearson r of per-base mean signal against the
+expected level) is 0.949 at target 4 and 0.730 at a per-read median target
+(#546).
+
+`revision="legacy"` reproduces escapepod before that fix — the per-read target
+and the absolute "no valid transition" test that slid the map. Use it only to
+compare against a model trained on corpora refined by an older release; maps from
+the two revisions are not interchangeable.
 
 The return value is `(refined_seq_to_signal_map, scale, shift, drift)`. The
 rescale parameters are returned **for inspection**; applying them is your
