@@ -201,8 +201,23 @@ pub fn decode(data: &[u8], sample_count: usize) -> Result<Vec<i16>> {
 /// keeping a second, scalar-only one: this function replaced a `decode_prefix`
 /// that never dispatched to SIMD and so ran a prefix slower than a full decode.
 pub fn decode_split(keys: &[u8], values: &[u8], sample_count: usize) -> Result<Vec<i16>> {
+    let mut out = Vec::new();
+    decode_split_into(keys, values, sample_count, &mut out)?;
+    Ok(out)
+}
+
+/// [`decode_split`] that **appends** the samples to a caller-owned buffer.
+///
+/// Allocates only if `out`'s spare capacity is short of `sample_count`. On
+/// error `out` is restored to the length it had on entry.
+pub fn decode_split_into(
+    keys: &[u8],
+    values: &[u8],
+    sample_count: usize,
+    out: &mut Vec<i16>,
+) -> Result<()> {
     if sample_count == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     if keys.len() < key_length(sample_count) {
         return Err(Error::Decompression(format!(
@@ -211,29 +226,38 @@ pub fn decode_split(keys: &[u8], values: &[u8], sample_count: usize) -> Result<V
             keys.len()
         )));
     }
+    let base = out.len();
+    out.reserve(sample_count);
+    let result = decode_split_dispatch(keys, values, sample_count, out);
+    if result.is_err() {
+        out.truncate(base);
+    }
+    result
+}
 
+/// Runtime dispatch behind [`decode_split_into`]; `out` already has the spare
+/// capacity and the key section is already known to be long enough.
+fn decode_split_dispatch(
+    keys: &[u8],
+    values: &[u8],
+    sample_count: usize,
+    out: &mut Vec<i16>,
+) -> Result<()> {
     #[cfg(target_arch = "x86_64")]
     {
-        let mut out: Vec<i16> = Vec::with_capacity(sample_count);
         if is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 verified at runtime.
-            unsafe {
-                simd_avx2::decode(keys, values, sample_count, &mut out)
-                    .map_err(|e| Error::Decompression(e.to_string()))?;
-            }
-            return Ok(out);
+            // SAFETY: AVX2 verified at runtime; capacity reserved by the caller.
+            return unsafe { simd_avx2::decode(keys, values, sample_count, out) }
+                .map_err(|e| Error::Decompression(e.to_string()));
         }
         if is_x86_feature_detected!("ssse3") {
-            // SAFETY: SSSE3 verified at runtime.
-            unsafe {
-                simd_ssse3::decode(keys, values, sample_count, &mut out)
-                    .map_err(|e| Error::Decompression(e.to_string()))?;
-            }
-            return Ok(out);
+            // SAFETY: SSSE3 verified at runtime; capacity reserved by the caller.
+            return unsafe { simd_ssse3::decode(keys, values, sample_count, out) }
+                .map_err(|e| Error::Decompression(e.to_string()));
         }
     }
 
-    decode_split_scalar(keys, values, sample_count)
+    decode_split_scalar_into(keys, values, sample_count, out)
 }
 
 /// Scalar SVB16 decode. Always available; serves as the fallback and the
@@ -264,6 +288,17 @@ pub fn decode_scalar(data: &[u8], sample_count: usize) -> Result<Vec<i16>> {
 /// samples' bytes.
 pub fn decode_split_scalar(keys: &[u8], values: &[u8], sample_count: usize) -> Result<Vec<i16>> {
     let mut samples = Vec::with_capacity(sample_count);
+    decode_split_scalar_into(keys, values, sample_count, &mut samples)?;
+    Ok(samples)
+}
+
+/// [`decode_split_scalar`] appending to a caller-owned buffer.
+fn decode_split_scalar_into(
+    keys: &[u8],
+    values: &[u8],
+    sample_count: usize,
+    samples: &mut Vec<i16>,
+) -> Result<()> {
     let mut data_offset = 0;
     let mut prev: u16 = 0;
 
@@ -302,7 +337,7 @@ pub fn decode_split_scalar(keys: &[u8], values: &[u8], sample_count: usize) -> R
         samples.push(current as i16);
     }
 
-    Ok(samples)
+    Ok(())
 }
 
 /// Total value-section bytes consumed by the first `n` samples, read from the

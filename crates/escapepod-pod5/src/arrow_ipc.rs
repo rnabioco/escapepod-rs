@@ -860,6 +860,26 @@ impl<'a> RawSignalChunk<'a> {
     }
 
     /// Raw `i16` samples of an uncompressed chunk.
+    /// Append this uncompressed chunk's samples to `out` (see
+    /// [`Self::samples_i16`]), allocating only if `out` lacks the capacity.
+    pub(crate) fn extend_samples_i16(&self, out: &mut Vec<i16>) -> Result<()> {
+        if self.signal.len() != self.samples as usize * 2 {
+            return Err(Error::InvalidState(format!(
+                "uncompressed signal chunk has {} bytes for {} samples",
+                self.signal.len(),
+                self.samples
+            )));
+        }
+        out.extend(
+            self.signal
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes([b[0], b[1]])),
+        );
+        Ok(())
+    }
+
     pub(crate) fn samples_i16(&self) -> Result<Vec<i16>> {
         if self.signal.len() != self.samples as usize * 2 {
             return Err(Error::InvalidState(format!(
@@ -875,6 +895,39 @@ impl<'a> RawSignalChunk<'a> {
             .iter()
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect())
+    }
+}
+
+/// The `(offset, length)` pairs of a signal batch's buffers, held inline.
+///
+/// A signal batch has 7 or 8 buffers and `ParsedBatch::parse` runs once per
+/// signal row fetched, so a `Vec` here was one heap allocation per chunk of
+/// every read. Buffers past the eighth are counted (the caller rejects the
+/// batch on the count) but not kept.
+#[derive(Default)]
+struct BufferInfos {
+    len: usize,
+    items: [(usize, usize); 8],
+}
+
+impl BufferInfos {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, info: (usize, usize)) {
+        if let Some(slot) = self.items.get_mut(self.len) {
+            *slot = info;
+        }
+        self.len += 1;
+    }
+}
+
+impl std::ops::Index<usize> for BufferInfos {
+    type Output = (usize, usize);
+
+    fn index(&self, index: usize) -> &(usize, usize) {
+        &self.items[..self.len.min(self.items.len())][index]
     }
 }
 
@@ -1000,7 +1053,7 @@ impl<'a> ParsedBatch<'a> {
     }
 
     /// Parse buffer info (offset, length) from RecordBatch metadata.
-    fn parse_buffer_infos(metadata: &[u8]) -> Result<Vec<(usize, usize)>> {
+    fn parse_buffer_infos(metadata: &[u8]) -> Result<BufferInfos> {
         if metadata.len() < 4 {
             return Err(Error::InvalidArrowIpc("Metadata too small".into()));
         }
@@ -1023,7 +1076,7 @@ impl<'a> ParsedBatch<'a> {
         let header_field_offset = read_u16_le(metadata, vtable_pos + 8)? as usize;
 
         if header_field_offset == 0 {
-            return Ok(Vec::new());
+            return Ok(BufferInfos::default());
         }
 
         // Navigate to RecordBatch table
@@ -1046,32 +1099,32 @@ impl<'a> ParsedBatch<'a> {
         // RecordBatch vtable: size(2), table_size(2), length(2), nodes(2), buffers(2)
         // buffers is at offset 8 in vtable
         if rb_vtable_size < 10 {
-            return Ok(Vec::new());
+            return Ok(BufferInfos::default());
         }
 
         let buffers_field_offset = read_u16_le(metadata, rb_vtable_pos + 8)? as usize;
 
         if buffers_field_offset == 0 {
-            return Ok(Vec::new());
+            return Ok(BufferInfos::default());
         }
 
         // Navigate to buffers vector
         let buffers_offset_pos = rb_table_pos + buffers_field_offset;
         if buffers_offset_pos + 4 > metadata.len() {
-            return Ok(Vec::new());
+            return Ok(BufferInfos::default());
         }
 
         let buffers_offset = read_u32_le(metadata, buffers_offset_pos)? as usize;
         let buffers_vec_pos = buffers_offset_pos + buffers_offset;
 
         if buffers_vec_pos + 4 > metadata.len() {
-            return Ok(Vec::new());
+            return Ok(BufferInfos::default());
         }
 
         let num_buffers = read_u32_le(metadata, buffers_vec_pos)? as usize;
 
         // Each Buffer struct is 16 bytes: offset(i64) + length(i64)
-        let mut buffers = Vec::with_capacity(num_buffers.min(metadata.len() / 16 + 1));
+        let mut buffers = BufferInfos::default();
         let buffers_data_start = buffers_vec_pos + 4;
 
         for i in 0..num_buffers {

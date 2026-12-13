@@ -17,11 +17,12 @@ use std::arch::x86_64::*;
 
 use super::tables::{DECODE_SHUFFLE, DECODED_LEN, ENCODE_SHUFFLE};
 
-/// Decode exactly `sample_count` samples from `(keys, values)` into `out`.
+/// Decode exactly `sample_count` samples from `(keys, values)`, **appending**
+/// them to `out`.
 ///
 /// # Safety
 /// Caller must ensure the CPU supports SSSE3 (`is_x86_feature_detected!`).
-/// `out` must have capacity for at least `sample_count` elements; this
+/// `out` must have spare capacity for at least `sample_count` elements; this
 /// function writes through the raw pointer and sets the length.
 #[target_feature(enable = "ssse3")]
 pub unsafe fn decode(
@@ -30,10 +31,13 @@ pub unsafe fn decode(
     sample_count: usize,
     out: &mut Vec<i16>,
 ) -> Result<(), &'static str> {
-    debug_assert!(out.capacity() >= sample_count);
+    // Appends after whatever `out` already holds, so a multi-chunk read can
+    // be decoded straight into one caller-owned buffer.
+    let base = out.len();
+    debug_assert!(out.capacity() >= base + sample_count);
 
-    out.clear();
-    let out_ptr = out.as_mut_ptr();
+    // SAFETY: `base <= capacity`, so the offset pointer stays in the allocation.
+    let out_ptr = unsafe { out.as_mut_ptr().add(base) };
 
     let full_blocks = sample_count / 8;
 
@@ -94,7 +98,7 @@ pub unsafe fn decode(
     // SAFETY: we wrote `written_samples` i16s via the store above; capacity
     // is guaranteed by the function contract.
     unsafe {
-        out.set_len(written_samples);
+        out.set_len(base + written_samples);
     }
 
     for i in written_samples..sample_count {

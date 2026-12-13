@@ -237,11 +237,30 @@ pub fn decompress_signal_prefix(
     total_samples: usize,
     max_samples: usize,
 ) -> Result<Vec<i16>> {
+    let mut out = Vec::new();
+    decompress_signal_prefix_into(data, total_samples, max_samples, &mut out)?;
+    Ok(out)
+}
+
+/// [`decompress_signal_prefix`] that **appends** the samples to a caller-owned
+/// buffer instead of returning a fresh one.
+///
+/// Pass `max_samples >= total_samples` for a whole chunk. The one-shot path
+/// (every full decode, and any prefix that cannot skip a ZSTD block) allocates
+/// nothing when `out` has `min(max_samples, total_samples)` spare capacity: the
+/// inflate goes through the per-thread scratch and SVB16 writes straight into
+/// `out`. On error `out` keeps the length it had on entry.
+pub fn decompress_signal_prefix_into(
+    data: &[u8],
+    total_samples: usize,
+    max_samples: usize,
+    out: &mut Vec<i16>,
+) -> Result<()> {
     use std::io::Read;
 
     let n = max_samples.min(total_samples);
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     if data.is_empty() {
         return Err(Error::Decompression(
@@ -266,7 +285,7 @@ pub fn decompress_signal_prefix(
                 )));
             }
             let (keys, values) = svb.split_at(keys_len);
-            svb16::decode_split(keys, values, n)
+            svb16::decode_split_into(keys, values, n, out)
         });
     }
 
@@ -287,7 +306,7 @@ pub fn decompress_signal_prefix(
         .read_exact(&mut values[..values_len])
         .map_err(|e| Error::Decompression(format!("ZSTD read (values) failed: {}", e)))?;
 
-    svb16::decode_split(&keys, &values, n)
+    svb16::decode_split_into(&keys, &values, n, out)
 }
 
 #[cfg(test)]

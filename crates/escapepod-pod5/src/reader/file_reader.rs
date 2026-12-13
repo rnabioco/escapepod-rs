@@ -670,6 +670,48 @@ impl Reader {
         self.get_signal_prefix(signal_rows, usize::MAX)
     }
 
+    /// [`Self::get_signal`] into a caller-owned buffer.
+    ///
+    /// `out` is cleared and then filled with the read's samples, exactly the
+    /// values [`Self::get_signal`] returns. When `out.capacity()` is already at
+    /// least the read's sample count the call performs **no heap allocation**:
+    /// each row's compressed bytes are sliced out of the mmap, inflated through
+    /// the per-thread ZSTD scratch (warm after the first decode on a thread)
+    /// and SVB16-decoded straight into `out`. A consumer decoding read after
+    /// read therefore keeps one buffer that grows to its longest read and stays
+    /// there, instead of one `Vec` per read.
+    ///
+    /// Chunks must agree on their `read_id`, as in [`Self::get_signal`]. On
+    /// error `out` is left empty.
+    ///
+    /// ```no_run
+    /// # use escapepod_pod5::Reader;
+    /// let reader = Reader::open("reads.pod5")?;
+    /// let mut signal = Vec::new();
+    /// for read in reader.reads()? {
+    ///     reader.get_signal_into(&read?.signal_rows, &mut signal)?;
+    ///     // ... use `signal`; its allocation is reused for the next read.
+    /// }
+    /// # Ok::<(), escapepod_pod5::Error>(())
+    /// ```
+    pub fn get_signal_into(&self, signal_rows: &[u64], out: &mut Vec<i16>) -> Result<()> {
+        let Some(footer) = self.signal_ipc_footer() else {
+            // No parseable signal footer: Arrow's own IPC reader, which owns
+            // its output. Rare enough that the copy is not worth avoiding.
+            let all = self.get_signal_fallback(signal_rows)?;
+            out.clear();
+            out.extend_from_slice(&all);
+            return Ok(());
+        };
+        super::signal_extractor::decode_rows_into(
+            footer,
+            self.signal_table_bytes()?,
+            signal_rows,
+            || self.source_label(),
+            out,
+        )
+    }
+
     /// Like [`Self::get_signal`] but decodes at most the first `max_samples`
     /// samples of the read — identical to `get_signal(..)[..max_samples]`, and
     /// shorter when the read is.
