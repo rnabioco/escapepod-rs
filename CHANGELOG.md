@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`cargo binstall` metadata for `escapepod-cli`.** `[package.metadata.binstall]` points at the Release's `escpod-v<version>-<target>.tar.gz` tarballs (binary at the archive root), so binstall downloads the prebuilt musl/macOS binary instead of compiling. The glibc GPU tarball is never picked by default. Takes effect for `cargo binstall --git https://github.com/rnabioco/escapepod-rs escapepod-cli`; by name (`cargo binstall escapepod-cli`) it needs the crate on crates.io, which none of the workspace crates are yet.
+
 ## 0.37.0 (2026-12-13)
 
 ### Added

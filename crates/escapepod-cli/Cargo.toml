@@ -17,6 +17,16 @@ name = "escpod"
 path = "src/main.rs"
 required-features = ["cli"]
 
+# `cargo binstall` fetches the prebuilt tarball the Release workflow attaches
+# (`escpod-v<version>-<target>.tar.gz`, the `escpod` binary at the archive
+# root) instead of compiling. The CPU tarballs are the musl and macOS ones; the
+# glibc GPU tarball is named `…-x86_64-unknown-linux-gnu-gpu.tar.gz`, so it does
+# not match `{ target }` and is never picked by default.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/escpod-v{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
 [dependencies]
 escapepod-signal = { workspace = true }
 escapepod-demux = { workspace = true }
