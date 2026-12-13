@@ -493,6 +493,12 @@ class KmerTable:
         self, seq: str, centre: int
     ) -> npt.NDArray[np.float32]: ...
 
+def orient_alignment(
+    seq: bytes,
+    cigar: list[tuple[str, int]],
+    reference: bytes,
+    is_reverse: bool,
+) -> tuple[bytes, list[tuple[str, int]], bytes]: ...
 def mad_normalize(signal: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]: ...
 def span_statistics(
     signal: npt.NDArray[np.float32],

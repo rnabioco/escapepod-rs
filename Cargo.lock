@@ -980,6 +980,7 @@ dependencies = [
  "libc",
  "noodles-bam",
  "noodles-bgzf",
+ "noodles-core",
  "noodles-sam",
  "rayon",
  "serde",

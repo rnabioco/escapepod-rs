@@ -507,10 +507,77 @@ fn py_refine_signal_map<'py>(
 }
 
 /// Register the signal-processing bindings on the module.
+/// `(seq, cigar, reference)` as returned by [`orient_alignment`].
+type OrientedPy<'py> = (
+    Bound<'py, pyo3::types::PyBytes>,
+    Vec<(char, u32)>,
+    Bound<'py, pyo3::types::PyBytes>,
+);
+
+/// Orient a reverse-strand alignment into read order (Remora's rule).
+///
+/// `cigar` is a list of `(op, length)` with `op` one of `MIDNSHP=X`. Returns
+/// `(seq, cigar, reference)`; a forward record is returned unchanged and
+/// orienting twice returns the input.
+#[pyfunction]
+#[pyo3(signature = (seq, cigar, reference, is_reverse))]
+fn orient_alignment<'py>(
+    py: Python<'py>,
+    seq: &[u8],
+    cigar: Vec<(char, u32)>,
+    reference: &[u8],
+    is_reverse: bool,
+) -> PyResult<OrientedPy<'py>> {
+    use escapepod_signal::mapping::{CigarKind, CigarOp};
+    let kinds = [
+        ('M', CigarKind::Match),
+        ('I', CigarKind::Insertion),
+        ('D', CigarKind::Deletion),
+        ('N', CigarKind::Skip),
+        ('S', CigarKind::SoftClip),
+        ('H', CigarKind::HardClip),
+        ('P', CigarKind::Pad),
+        ('=', CigarKind::SequenceMatch),
+        ('X', CigarKind::SequenceMismatch),
+    ];
+    let ops = cigar
+        .iter()
+        .map(|&(c, n)| {
+            kinds
+                .iter()
+                .find(|(k, _)| *k == c)
+                .map(|&(_, kind)| CigarOp::new(kind, n))
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "unknown CIGAR op {c:?}; expected one of MIDNSHP=X"
+                    ))
+                })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let o = escapepod_signal::orientation::orient_alignment(seq, &ops, reference, is_reverse);
+    let out = o
+        .cigar
+        .iter()
+        .map(|op| {
+            let c = kinds
+                .iter()
+                .find(|(_, k)| *k == op.kind)
+                .map_or('?', |&(c, _)| c);
+            (c, op.len)
+        })
+        .collect();
+    Ok((
+        pyo3::types::PyBytes::new(py, &o.seq),
+        out,
+        pyo3::types::PyBytes::new(py, &o.reference),
+    ))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyKmerTable>()?;
     m.add_function(wrap_pyfunction!(mad_normalize, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_signal, m)?)?;
+    m.add_function(wrap_pyfunction!(orient_alignment, m)?)?;
     m.add_function(wrap_pyfunction!(py_refine_signal_map, m)?)?;
     m.add_function(wrap_pyfunction!(span_statistics, m)?)?;
     m.add_function(wrap_pyfunction!(span_statistics_batch, m)?)?;
