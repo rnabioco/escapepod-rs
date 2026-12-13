@@ -30,9 +30,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use super::cache::cache_key;
 use super::cached_reader;
 use super::file_reader::{Reader, autoindex_max};
+use crate::arrow_helpers::ReadsBatchView;
 use crate::error::{Error, Result};
 use crate::types::{ReadData, RunInfoData, Uuid};
 use crate::utils::pod5_assembler::deduplicate_run_infos;
+use arrow::record_batch::RecordBatch;
 
 /// Suffix used to match files inside a scanned directory when the caller
 /// does not name one — `*.pod5` with the glob stripped to a plain suffix.
@@ -237,6 +239,55 @@ impl Dataset {
         Ok(out)
     }
 
+    /// Walk the dataset's reads-table batches in ascending file order — files
+    /// as in [`Self::paths`], batches in table order within each — optionally
+    /// keeping only the reads whose id is in `ids`.
+    ///
+    /// With `ids == None` every batch of every file is yielded. With a set,
+    /// only batches holding at least one wanted read are yielded, each with
+    /// the matching rows in ascending order ([`DatasetBatch::rows`]); ids
+    /// absent from the dataset are simply never seen.
+    ///
+    /// The filter never builds a read-id index. A file whose index is already
+    /// resident, or that has a `.p5s` sidecar to load it from, is planned from
+    /// that index and only its matching batches are decoded. Any other file is
+    /// filtered as it is walked: one `read_id`-column projection per batch,
+    /// and a full decode only for a batch with a match. That is a single
+    /// forward pass over the id column for the whole call, interleaved with
+    /// the batches it yields — against [`Self::reads_by_ids`] and
+    /// [`Self::owning_reader`], which scan the whole column up front before
+    /// the first lookup can answer.
+    ///
+    /// The iterator is lazy and does no work a consumer has not asked for, so
+    /// a caller that has collected everything it wants can just drop it. Read
+    /// order is file order, which is also ascending signal order for a file
+    /// written in one pass — the order a network filesystem wants (see
+    /// [`Reader::get_signal_bulk`]).
+    ///
+    /// ```no_run
+    /// use escapepod_pod5::Dataset;
+    ///
+    /// let dataset = Dataset::open("run_dir/")?;
+    /// let mut signal = Vec::new();
+    /// for item in dataset.batches(None) {
+    ///     let item = item?;
+    ///     let view = item.view()?;
+    ///     for row in item.rows() {
+    ///         let read = view.read(row)?;
+    ///         item.reader.get_signal_into(&read.signal_rows, &mut signal)?;
+    ///     }
+    /// }
+    /// # Ok::<(), escapepod_pod5::Error>(())
+    /// ```
+    pub fn batches<'a>(&'a self, ids: Option<&'a HashSet<Uuid>>) -> DatasetBatches<'a> {
+        DatasetBatches {
+            dataset: self,
+            ids,
+            file: 0,
+            cursor: None,
+        }
+    }
+
     /// The shared reader that owns `id`, or `Ok(None)` if `id` is simply not
     /// part of this dataset.
     ///
@@ -342,6 +393,178 @@ impl Dataset {
         Ok(map)
     }
 }
+
+/// One reads-table batch of one file, as yielded by [`Dataset::batches`].
+#[non_exhaustive]
+pub struct DatasetBatch {
+    /// Index of the owning file in [`Dataset::paths`].
+    pub file_index: usize,
+    /// Index of this batch in the owning file's reads table.
+    pub batch_index: usize,
+    /// The owning file's shared reader, for signal access.
+    pub reader: Arc<Reader>,
+    /// The decoded reads-table batch (all of its rows, filtered or not).
+    pub batch: RecordBatch,
+    /// Rows selected by the read-id filter, ascending; `None` without one.
+    selected: Option<Vec<usize>>,
+}
+
+impl DatasetBatch {
+    /// The rows of [`Self::batch`] to visit, ascending: the filter's matches,
+    /// or every row when [`Dataset::batches`] was given no id set.
+    pub fn rows(&self) -> impl Iterator<Item = usize> + '_ {
+        let all = match self.selected {
+            Some(_) => 0..0,
+            None => 0..self.batch.num_rows(),
+        };
+        self.selected.iter().flatten().copied().chain(all)
+    }
+
+    /// Number of rows [`Self::rows`] yields.
+    pub fn row_count(&self) -> usize {
+        self.selected
+            .as_ref()
+            .map_or_else(|| self.batch.num_rows(), Vec::len)
+    }
+
+    /// A column-resolved view of [`Self::batch`], for `view.read(row)`.
+    pub fn view(&self) -> Result<ReadsBatchView<'_>> {
+        ReadsBatchView::new(&self.batch, false)
+    }
+}
+
+/// Where [`DatasetBatches`] stands within one file.
+enum FileCursor {
+    /// Visit batches `next..total`; with a filter, test each one's id column.
+    Scan { next: usize, total: usize },
+    /// Matching `(batch, rows)` pairs resolved from a resident read index.
+    Planned(std::vec::IntoIter<(usize, Vec<usize>)>),
+}
+
+impl FileCursor {
+    fn open(reader: &Reader, ids: Option<&HashSet<Uuid>>) -> Result<Self> {
+        if let Some(ids) = ids
+            && (reader.read_index_if_built().is_some() || reader.has_sidecar_index())
+        {
+            // Cheap here by construction: resident, or one sidecar load.
+            let index = reader.read_index()?;
+            let mut plan: std::collections::BTreeMap<usize, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for id in ids {
+                if let Some((batch, row)) = index.get(id) {
+                    plan.entry(batch).or_default().push(row);
+                }
+            }
+            let mut plan: Vec<(usize, Vec<usize>)> = plan.into_iter().collect();
+            for (_, rows) in &mut plan {
+                rows.sort_unstable();
+            }
+            return Ok(Self::Planned(plan.into_iter()));
+        }
+        Ok(Self::Scan {
+            next: 0,
+            total: reader.read_batch_count()?,
+        })
+    }
+
+    /// The next batch of this file to yield, or `None` once it is exhausted.
+    #[allow(clippy::type_complexity)]
+    fn advance(
+        &mut self,
+        reader: &Reader,
+        ids: Option<&HashSet<Uuid>>,
+    ) -> Option<Result<(usize, RecordBatch, Option<Vec<usize>>)>> {
+        match self {
+            Self::Planned(plan) => {
+                let (index, rows) = plan.next()?;
+                Some(reader.read_batch(index).map(|b| (index, b, Some(rows))))
+            }
+            Self::Scan { next, total } => {
+                while *next < *total {
+                    let index = *next;
+                    // Advance first, so an error on this batch is reported
+                    // once and the walk carries on behind it.
+                    *next += 1;
+                    let Some(ids) = ids else {
+                        return Some(reader.read_batch(index).map(|b| (index, b, None)));
+                    };
+                    let rows: Vec<usize> = match reader.read_ids_from_batch(index) {
+                        Ok(batch_ids) => batch_ids
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, id)| ids.contains(id))
+                            .map(|(row, _)| row)
+                            .collect(),
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if !rows.is_empty() {
+                        return Some(reader.read_batch(index).map(|b| (index, b, Some(rows))));
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Iterator over a [`Dataset`]'s reads-table batches in ascending file order;
+/// see [`Dataset::batches`].
+pub struct DatasetBatches<'a> {
+    dataset: &'a Dataset,
+    ids: Option<&'a HashSet<Uuid>>,
+    /// Index of the file being walked.
+    file: usize,
+    /// Position within that file; `None` until its first batch is asked for.
+    cursor: Option<FileCursor>,
+}
+
+impl Iterator for DatasetBatches<'_> {
+    type Item = Result<DatasetBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let (_, reader) = self.dataset.files.get(self.file)?;
+            let cursor = match &mut self.cursor {
+                Some(cursor) => cursor,
+                None => match FileCursor::open(reader, self.ids) {
+                    Ok(cursor) => self.cursor.insert(cursor),
+                    Err(e) => {
+                        // Report this file once and move on to the next.
+                        self.file += 1;
+                        return Some(Err(e));
+                    }
+                },
+            };
+            match cursor.advance(reader, self.ids) {
+                Some(Ok((batch_index, batch, selected))) => {
+                    return Some(Ok(DatasetBatch {
+                        file_index: self.file,
+                        batch_index,
+                        reader: Arc::clone(reader),
+                        batch,
+                        selected,
+                    }));
+                }
+                Some(Err(e)) => return Some(Err(e)),
+                None => {
+                    self.file += 1;
+                    self.cursor = None;
+                }
+            }
+        }
+    }
+}
+
+// `Reader` and `Dataset` are shared across threads everywhere (`Arc<Reader>`
+// in the caches, rayon in the bulk paths). Nothing but auto traits made that
+// true, so a field that is neither — an `Rc`, a `RefCell` — would only have
+// surfaced as an error at some distant use. Pin it here instead.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Reader>();
+    assert_send_sync::<Dataset>();
+    assert_send_sync::<DatasetBatch>();
+};
 
 /// A cache of open datasets, keyed by the canonicalized root path(s) each was
 /// opened from.

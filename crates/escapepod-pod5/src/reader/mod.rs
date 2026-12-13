@@ -12,7 +12,9 @@ mod signal_extractor;
 mod v6_compat;
 
 pub use cache::{ReaderCache, cached_reader, global_reader_cache};
-pub use dataset::{Dataset, DatasetCache, cached_dataset, global_dataset_cache};
+pub use dataset::{
+    Dataset, DatasetBatch, DatasetBatches, DatasetCache, cached_dataset, global_dataset_cache,
+};
 pub use file_reader::{
     NonUniformSignalBatch, Reader, SignalCalibration, autoindex_max, signal_footer_parses,
 };

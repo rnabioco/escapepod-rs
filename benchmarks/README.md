@@ -1,5 +1,42 @@
 # Benchmark Results
 
+## POD5 decode only: `decode_bench` (2026-12-13)
+
+`cargo run --release -p escapepod-pod5 --example decode_bench -- <pod5>
+--threads N --passes 3`, escapepod-pod5 0.35.0 plus `Reader::get_signal_into`.
+One node: `srun -p normal -c 16 --mem 24G`, compute22, Xeon Gold 6140 (AVX2).
+Input: one real POD5 read in place from BeeGFS,
+`escapepod-models/data/20260828_FDX1-4_Demux/FDX1-4_Run2/.../pod5/PBK76651_a6de399f_79ab3697_4.pod5`
+(1,706,524,872 bytes, 76,840 reads, 1,750,103,876 samples, mean 22.8k
+samples/read). Only the VBZ decode of every read into a reused per-thread
+buffer is timed; the reads-table walk that lists the signal rows (0.09 s) is
+not. One run of three passes per thread count, not repeated, and taken
+before the last per-chunk allocation (the buffer-info list in `arrow_ipc`) was
+removed, so the warm rows are if anything slightly low.
+
+| Threads | Pass | Page cache | Wall | reads/s | samples/s |
+|---:|---|---|---:|---:|---:|
+| 1 | 1 | cold | 14.21 s | 5,407 | 1.23e8 |
+| 1 | 2 | warm | 2.47 s | 31,054 | 7.07e8 |
+| 1 | 3 | warm | 2.47 s | 31,096 | 7.08e8 |
+| 16 | 1 | warm, fresh mmap | 2.61 s | 29,415 | 6.70e8 |
+| 16 | 2 | warm | 0.38 s | 200,746 | 4.57e9 |
+| 16 | 3 | warm | 0.41 s | 189,858 | 4.32e9 |
+
+What it says, and does not:
+
+- **Cold is one number, at one thread**: 120 MB/s of file, i.e. the mmap
+  demand-paging rate on BeeGFS, not the decoder. "Cold" means the first read
+  of the file on that node in that job; the page cache was not dropped (no
+  root), so it is only as cold as nobody else having read the file there.
+- The 16-thread process started right after, with the file already cached by the
+  1-thread run, so its pass 1 is **not** a cold number: it is the cost of
+  faulting a cached file into a new mapping. A cold 16-thread figure is still
+  to be measured, on a second file.
+- Warm, one core decodes 7.1e8 samples/s (690 MB/s of file); 16 threads reach
+  4.3e9 to 4.6e9, a 6.3x speed-up, so the warm path is memory-bound well
+  before it is core-bound.
+
 ## `escpod convert` vs blue-crab and slow5tools (2026-11-30)
 
 `benchmarks/benchmark_convert.sh`, escpod 0.34.0+b867009 (`--release`), blue-crab

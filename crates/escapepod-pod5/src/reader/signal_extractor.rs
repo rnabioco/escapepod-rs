@@ -64,6 +64,51 @@ pub(crate) fn decode_chunks(chunks: &[RawSignalChunk<'_>], max_samples: usize) -
     Ok(result)
 }
 
+/// Decode the signal rows of one read into `out`, replacing its contents.
+///
+/// The buffer-reusing counterpart of `extract_signal_rows` + [`decode_chunks`]:
+/// rows are located and decoded one at a time, in the order given, so nothing
+/// is collected in between and SVB16 writes straight into `out`. With
+/// `out.capacity()` at least the read's sample count the call allocates
+/// nothing. Chunk read ids are checked as in [`verify_chunk_ids`]; `source` is
+/// only called to label an error.
+pub(crate) fn decode_rows_into(
+    footer: &crate::arrow_ipc::ArrowIpcFooter,
+    signal_bytes: &[u8],
+    signal_rows: &[u64],
+    source: impl FnOnce() -> String,
+    out: &mut Vec<i16>,
+) -> Result<()> {
+    use crate::compression::vbz::decompress_signal_prefix_into;
+
+    out.clear();
+    let mut want: Option<[u8; 16]> = None;
+    for &row in signal_rows {
+        let chunk = footer.extract_signal_row(row, signal_bytes)?;
+        let want = *want.get_or_insert(chunk.read_id);
+        if chunk.read_id != want {
+            out.clear();
+            return Err(Error::SignalReadIdMismatch {
+                file: source(),
+                expected: Uuid::from_bytes(want),
+                found: Uuid::from_bytes(chunk.read_id),
+                row,
+            });
+        }
+        let cs = chunk.samples as usize;
+        let decoded = if chunk.uncompressed {
+            chunk.extend_samples_i16(out)
+        } else {
+            decompress_signal_prefix_into(chunk.signal, cs, cs, out)
+        };
+        if let Err(e) = decoded {
+            out.clear();
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// Thread-safe signal extractor for parallel per-read signal extraction.
 ///
 /// Holds an immutable reference to the memory-mapped signal table bytes and
@@ -117,6 +162,18 @@ impl<'a> SignalExtractor<'a> {
         max_samples: usize,
     ) -> Result<Vec<i16>> {
         self.get_signal_impl(Some(read_id), signal_rows, max_samples)
+    }
+
+    /// [`Self::get_signal`] into a caller-owned buffer; see
+    /// [`Reader::get_signal_into`](super::Reader::get_signal_into).
+    pub fn get_signal_into(&self, signal_rows: &[u64], out: &mut Vec<i16>) -> Result<()> {
+        decode_rows_into(
+            &self.footer,
+            self.signal_bytes,
+            signal_rows,
+            || self.source.clone(),
+            out,
+        )
     }
 
     fn get_signal_impl(

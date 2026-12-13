@@ -4,10 +4,11 @@
 //! different subset of the helpers, so unused items here are expected per-binary.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-use escapepod_pod5::{EndReason, ReadData, RunInfoData, Uuid, Writer, WriterOptions};
+use escapepod_pod5::{Dataset, EndReason, ReadData, RunInfoData, Uuid, Writer, WriterOptions};
+use tempfile::TempDir;
 
 pub fn make_run_info(acq_id: &str) -> RunInfoData {
     RunInfoData {
@@ -103,4 +104,74 @@ pub fn write_fixture(
     }
     writer.finish().expect("writer.finish");
     WrittenFile { read_ids: ids }
+}
+
+// --- `Dataset::batches` fixtures (test_dataset_batches*.rs) ---
+
+pub const FILES: usize = 3;
+pub const READS_PER_FILE: usize = 23;
+pub const SAMPLES: usize = 300;
+
+/// Three files of 23 reads, 5 reads to a reads-table batch, so each file has
+/// several batches and a short last one. Returns ids in file-then-row order.
+pub fn batches_fixture() -> (TempDir, Vec<PathBuf>, Vec<Uuid>) {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut paths = Vec::new();
+    let mut ids = Vec::new();
+    for f in 0..FILES {
+        let path = tmp.path().join(format!("part_{f}.pod5"));
+        let options = WriterOptions {
+            read_batch_size: 5,
+            ..Default::default()
+        };
+        let mut writer = Writer::create(&path, options).expect("writer::create");
+        let run_idx = writer
+            .add_run_info(make_run_info("batches_acq"))
+            .expect("add_run_info");
+        for i in 0..READS_PER_FILE {
+            let n = (f * READS_PER_FILE + i) as u32 + 1;
+            let mut read = make_read(run_idx, n, SAMPLES as u64);
+            read.read_id = Uuid::from_u128(0xBA7C_0000 + u128::from(n));
+            ids.push(read.read_id);
+            writer
+                .add_read(read, &synth_signal(SAMPLES, u64::from(n)))
+                .expect("add_read");
+        }
+        writer.finish().expect("finish");
+        paths.push(path);
+    }
+    (tmp, paths, ids)
+}
+
+/// Walk `dataset.batches(ids)` and return `(file, batch, read id)` per read.
+pub fn walk_batches(dataset: &Dataset, ids: Option<&HashSet<Uuid>>) -> Vec<(usize, usize, Uuid)> {
+    let mut out = Vec::new();
+    let mut signal = Vec::new();
+    for item in dataset.batches(ids) {
+        let item = item.unwrap();
+        let view = item.view().unwrap();
+        assert_eq!(item.rows().count(), item.row_count());
+        assert!(item.row_count() > 0, "an empty batch was yielded");
+        let rows: Vec<usize> = item.rows().collect();
+        assert!(rows.is_sorted(), "rows within a batch must ascend");
+        for row in rows {
+            let read = view.read(row).unwrap();
+            item.reader
+                .get_signal_into(&read.signal_rows, &mut signal)
+                .unwrap();
+            assert_eq!(signal.len(), SAMPLES);
+            out.push((item.file_index, item.batch_index, read.read_id));
+        }
+    }
+    out
+}
+
+pub fn wanted_ids(ids: &[Uuid]) -> HashSet<Uuid> {
+    // Scattered over all three files, plus one id the dataset does not hold.
+    let mut set: HashSet<Uuid> = [0, 4, 5, 22, 23, 40, 41, 68]
+        .iter()
+        .map(|&i| ids[i])
+        .collect();
+    set.insert(Uuid::from_u128(0xDEAD));
+    set
 }

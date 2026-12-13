@@ -7,4 +7,6 @@
 pub mod svb16;
 pub mod vbz;
 
-pub use vbz::{compress_signal, decompress_signal, decompress_signal_prefix};
+pub use vbz::{
+    compress_signal, decompress_signal, decompress_signal_prefix, decompress_signal_prefix_into,
+};
