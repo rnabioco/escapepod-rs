@@ -176,11 +176,16 @@ fn run_waveform(
         );
     }
     let spinner = create_spinner("scanning BAM")?;
-    let scan = waveform::scan_bam(
+    let strand = bundle
+        .waveform_provenance
+        .as_ref()
+        .map_or_else(Default::default, |p| p.strand_policy);
+    let scan = waveform::scan_bam_with(
         &args.bam,
         geometry,
         bundle.anchor.motif_offset,
         args.min_mapq,
+        strand,
     )?;
     spinner.finish_with_message(format!(
         "{} BAM records scanned, {} reads anchored",
@@ -554,6 +559,7 @@ fn provenance_ds(bundle: &ChargingBundle, device: &DeviceProvenance) -> String {
 fn skip_label(reason: SkipReason) -> &'static str {
     match reason {
         SkipReason::Filtered => "unmapped/filtered",
+        SkipReason::ReverseStrand => "reverse strand (bundle is forward-only)",
         SkipReason::NoMdTag => "no MD tag (aligned reference unavailable)",
         SkipReason::LowMapq => "low mapq",
         SkipReason::NoGeometry => "reference without junction",

@@ -205,8 +205,12 @@ pub struct AnchoredRead {
 /// Why a BAM record produced no [`AnchoredRead`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SkipReason {
-    /// Unmapped, reverse-strand, secondary, or supplementary.
+    /// Unmapped, secondary, or supplementary (and, for the column variants,
+    /// reverse-strand).
     Filtered,
+    /// Reverse-strand record scored against a bundle that only saw forward
+    /// reads (`strand_policy` forward or absent). Windowed variant only.
+    ReverseStrand,
     /// Mapping quality below the cutoff.
     LowMapq,
     /// Reference name absent from the junction geometry.
@@ -229,6 +233,7 @@ impl SkipReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Filtered => "filtered",
+            Self::ReverseStrand => "reverse_strand",
             Self::NoMdTag => "no_md_tag",
             Self::LowMapq => "low_mapq",
             Self::NoGeometry => "no_geometry",

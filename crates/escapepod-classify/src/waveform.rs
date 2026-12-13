@@ -49,7 +49,7 @@ use noodles_sam::alignment::record::cigar::op::Kind;
 use noodles_sam::alignment::record::data::field::Tag;
 
 use crate::anchor::SkipReason;
-use crate::bundle::WaveformSpec;
+use crate::bundle::{StrandPolicy, WaveformSpec};
 use crate::geometry::RefGeometry;
 use crate::recipe::KmerLevels;
 
@@ -87,6 +87,11 @@ pub struct WaveformRead {
     /// The aligned reference, from this read's `MD` tag — see
     /// [`reference_from_md`] for why it is not sliced from the FASTA.
     pub ref_seq: Vec<u8>,
+    /// The record was on the reverse strand and has been oriented into read
+    /// order (see [`escapepod_signal::orientation`]): `cigar`, `ref_seq` and
+    /// `base_index` are in read order, while `ref_start`/`ref_end` stay the
+    /// forward-strand span. Always `false` under [`StrandPolicy::Forward`].
+    pub reverse: bool,
 }
 
 /// The aligned reference, rebuilt from the read's `MD` tag.
@@ -189,14 +194,18 @@ fn scan_record(
     geometry: &HashMap<String, RefGeometry>,
     motif_offset: usize,
     min_mapq: u8,
+    strand: StrandPolicy,
 ) -> std::result::Result<WaveformRead, SkipReason> {
     let flags = record.flags();
-    if flags.is_unmapped()
-        || flags.is_reverse_complemented()
-        || flags.is_secondary()
-        || flags.is_supplementary()
-    {
+    if flags.is_unmapped() || flags.is_secondary() || flags.is_supplementary() {
         return Err(SkipReason::Filtered);
+    }
+    let reverse = flags.is_reverse_complemented();
+    // A forward-only bundle never saw an oriented minus-strand read, so
+    // scoring one would be extrapolation. Counted apart from `Filtered` so a
+    // run can say how many reads this excluded.
+    if reverse && strand == StrandPolicy::Forward {
+        return Err(SkipReason::ReverseStrand);
     }
     let mapq = record.mapping_quality().map(u8::from).unwrap_or(255);
     if mapq < min_mapq {
@@ -254,6 +263,17 @@ fn scan_record(
         return Err(SkipReason::NoMdTag);
     }
 
+    // Orient *after* the reference is resolved reference-forward, and before
+    // anything reads a sequence. `mv`/`ts`/`ns` and the signal never turn.
+    // The anchor was found in forward reference coordinates (the motif search
+    // is on the FASTA), so its oriented index is counted from the other end.
+    let (cigar, ref_seq, base_index) = if reverse {
+        let o = escapepod_signal::orientation::orient_alignment(&query, &cigar, &ref_seq, true);
+        (o.cigar, o.reference, (ref_end - 1 - anchor_ref) as i64)
+    } else {
+        (cigar, ref_seq, (anchor_ref - ref_start) as i64)
+    };
+
     Ok(WaveformRead {
         read_id,
         ref_seq,
@@ -266,7 +286,8 @@ fn scan_record(
         cigar,
         ref_start,
         ref_end,
-        base_index: (anchor_ref - ref_start) as i64,
+        base_index,
+        reverse,
     })
 }
 
@@ -285,11 +306,34 @@ fn move_table(record: &RecordBuf) -> Option<(usize, Vec<u8>, i64, i64)> {
 /// anchoring is per-record CPU and decoding is a single cursor, so records are
 /// decoded serially and anchored in parallel, and the fold back is serial and
 /// in file order so the best-mapq dedup is deterministic.
+///
+/// Forward-strand only: reverse-strand records are skipped as
+/// [`SkipReason::ReverseStrand`]. A bundle that declares both strands goes
+/// through [`scan_bam_with`] with its [`StrandPolicy`].
 pub fn scan_bam(
     bam_path: &std::path::Path,
     geometry: &HashMap<String, RefGeometry>,
     motif_offset: usize,
     min_mapq: u8,
+) -> Result<WaveformScan> {
+    scan_bam_with(
+        bam_path,
+        geometry,
+        motif_offset,
+        min_mapq,
+        StrandPolicy::Forward,
+    )
+}
+
+/// [`scan_bam`] with the bundle's strand policy: under
+/// [`StrandPolicy::Both`] reverse-strand records are oriented into read order
+/// instead of skipped.
+pub fn scan_bam_with(
+    bam_path: &std::path::Path,
+    geometry: &HashMap<String, RefGeometry>,
+    motif_offset: usize,
+    min_mapq: u8,
+    strand: StrandPolicy,
 ) -> Result<WaveformScan> {
     let file = std::fs::File::open(bam_path)
         .with_context(|| format!("cannot open BAM {}", bam_path.display()))?;
@@ -329,7 +373,9 @@ pub fn scan_bam(
                     .reference_sequence_id()
                     .and_then(|id| ref_names.get(id))
                 {
-                    Some(name) => scan_record(record, name, geometry, motif_offset, min_mapq),
+                    Some(name) => {
+                        scan_record(record, name, geometry, motif_offset, min_mapq, strand)
+                    }
                     None => Err(SkipReason::Filtered),
                 }
             })
@@ -1071,5 +1117,90 @@ mod tests {
             resolved.len() - 9 + 1,
             "every full window scores once the ambiguity is resolved"
         );
+    }
+
+    // ---- strand orientation (#550) -------------------------------------
+
+    use noodles_sam::alignment::record::Flags;
+    use noodles_sam::alignment::record_buf::data::field::{Value, value::Array};
+    use noodles_sam::alignment::record_buf::{Cigar, Data, Sequence};
+
+    fn geom(motif_start: usize) -> HashMap<String, RefGeometry> {
+        let g = RefGeometry {
+            motif_start,
+            junction: 0,
+            cca_a: 0,
+            divergent: 0,
+            body_mid: 0,
+            polya_mid: 0,
+            left_anchor: None,
+            right_anchor: None,
+        };
+        HashMap::from([("r".to_string(), g)])
+    }
+
+    /// 10 bases aligned at reference [20, 30), mismatch at read index 4.
+    fn record(flags: Flags) -> RecordBuf {
+        let data: Data = [
+            (
+                Tag::new(b'm', b'v'),
+                Value::Array(Array::UInt8(vec![5, 1, 0, 1, 0, 1])),
+            ),
+            (Tag::new(b'n', b's'), Value::Int32(400)),
+            (Tag::new(b't', b's'), Value::Int32(0)),
+            (Tag::new(b'M', b'D'), Value::String("4G5".into())),
+        ]
+        .into_iter()
+        .collect();
+        RecordBuf::builder()
+            .set_name("00000000-0000-0000-0000-000000000001")
+            .set_flags(flags)
+            .set_alignment_start(noodles_core::Position::try_from(21).unwrap())
+            .set_cigar(Cigar::from(vec![
+                noodles_sam::alignment::record::cigar::Op::new(Kind::Match, 10),
+            ]))
+            .set_sequence(Sequence::from(b"ACGTTCGTAC".to_vec()))
+            .set_data(data)
+            .build()
+    }
+
+    #[test]
+    fn a_reverse_record_is_a_distinct_skip_under_a_forward_only_bundle() {
+        let r = record(Flags::REVERSE_COMPLEMENTED);
+        let err = scan_record(&r, "r", &geom(22), 2, 0, StrandPolicy::Forward).unwrap_err();
+        assert_eq!(err, SkipReason::ReverseStrand);
+        // Unmapped / secondary stay `Filtered`.
+        let r = record(Flags::SECONDARY);
+        let err = scan_record(&r, "r", &geom(22), 2, 0, StrandPolicy::Forward).unwrap_err();
+        assert_eq!(err, SkipReason::Filtered);
+    }
+
+    #[test]
+    fn a_forward_record_is_unchanged_by_the_policy() {
+        let r = record(Flags::empty());
+        let a = scan_record(&r, "r", &geom(22), 2, 0, StrandPolicy::Forward).unwrap();
+        let b = scan_record(&r, "r", &geom(22), 2, 0, StrandPolicy::Both).unwrap();
+        assert!(!a.reverse && !b.reverse);
+        assert_eq!(a.ref_seq, b.ref_seq);
+        assert_eq!(a.cigar, b.cigar);
+        assert_eq!(a.base_index, b.base_index);
+        assert_eq!(a.base_index, 4); // anchor 24 - ref_start 20
+        assert_eq!(a.ref_seq, b"ACGTgCGTAC");
+    }
+
+    #[test]
+    fn a_reverse_record_is_oriented_under_both_strands() {
+        let r = record(Flags::REVERSE_COMPLEMENTED);
+        let got = scan_record(&r, "r", &geom(22), 2, 0, StrandPolicy::Both).unwrap();
+        assert!(got.reverse);
+        // Reference is the forward MD reconstruction, reverse-complemented.
+        assert_eq!(got.ref_seq, b"GTACGcACGT");
+        // Anchor 24 in a [20, 30) span is index 5 from the far end.
+        assert_eq!(got.base_index, 29 - 24);
+        // Signal-side fields never turn.
+        assert_eq!((got.ns, got.ts, got.stride), (400, 0, 5));
+        assert_eq!(got.moves, vec![1, 0, 1, 0, 1]);
+        // Forward span is kept.
+        assert_eq!((got.ref_start, got.ref_end), (20, 30));
     }
 }

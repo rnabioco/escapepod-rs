@@ -28,6 +28,7 @@ pub mod fasta;
 pub mod features;
 pub mod lstm;
 pub mod mapping;
+pub mod orientation;
 pub mod resquiggle;
 pub mod segmentation;
 pub mod seq_encoding;
