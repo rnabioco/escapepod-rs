@@ -758,6 +758,21 @@ struct WaveformPreprocessing {
     motif_reference: Doc,
     #[serde(default)]
     recover_softclip_signal: Option<bool>,
+    /// `"forward"` | `"both"`: whether the model saw oriented minus-strand
+    /// reads (rnabioco/escapepod-rs#551). Absent means `forward`. Kept as a
+    /// string so an unknown value is refused naming the key.
+    #[serde(default)]
+    strand_policy: Option<String>,
+    /// `"rna"` | `"dna"`. Absent means `rna`.
+    #[serde(default)]
+    molecule: Option<String>,
+    /// Sample rate in Hz the corpus was cut at. Absent means unrecorded.
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    /// `"legacy"` | `"current"`: the refinement frame (#546). Absent means
+    /// `legacy`.
+    #[serde(default)]
+    refine_revision: Option<String>,
     /// The corpus's `prepare_config.json`, carried verbatim. Provenance: every
     /// value this runtime acts on is restated as a field above, and reading it
     /// from here as well would be a second parse of the same rule.
@@ -1128,6 +1143,9 @@ pub struct ChargingBundle {
     /// divergence. Cross-checked against the bundle's own geometry at load;
     /// never checked against the caller's sample — see [`AdapterWindow`].
     pub adapter_window: Option<AdapterWindow>,
+    /// What the windowed variant's model was trained on: strands, molecule,
+    /// sample rate, refinement frame. `None` for the other variants.
+    pub waveform_provenance: Option<WaveformProvenance>,
     /// Path to the windowed variant's ONNX file, retained so a GPU-batched
     /// scorer can be built on demand (`waveform_net_gpu`) — the CPU scorer
     /// above is already loaded from it and does not need the path again.
@@ -1671,6 +1689,173 @@ fn waveform_spec(
     Ok(spec)
 }
 
+/// Which strands the model was trained on (`strand_policy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrandPolicy {
+    /// Forward-strand alignments only. What every published bundle is.
+    #[default]
+    Forward,
+    /// Forward and oriented reverse-strand alignments.
+    Both,
+}
+
+/// The molecule the model was trained on (`molecule`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Molecule {
+    #[default]
+    Rna,
+    Dna,
+}
+
+impl Molecule {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rna => "rna",
+            Self::Dna => "dna",
+        }
+    }
+
+    /// The molecule a sequencing kit prepares, or `None` for a kit this table
+    /// does not know. Deliberately conservative: only a *known* kit can
+    /// contradict a bundle, an unknown one is warned about and scored.
+    pub fn of_kit(kit: &str) -> Option<Self> {
+        let kit = kit.trim().to_ascii_uppercase();
+        if kit.starts_with("SQK-RNA") {
+            return Some(Self::Rna);
+        }
+        const DNA: &[&str] = &[
+            "SQK-LSK", "SQK-NBD", "SQK-RBK", "SQK-RAD", "SQK-ULK", "SQK-PCB", "SQK-RPB", "SQK-LWB",
+            "SQK-MLK", "SQK-16S", "SQK-PCS", "SQK-DCS", "SQK-CS9", "SQK-APK", "SQK-RLB",
+        ];
+        DNA.iter().any(|p| kit.starts_with(p)).then_some(Self::Dna)
+    }
+}
+
+/// The refinement frame a corpus was built under (`refine_revision`, #546).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RefineFrame {
+    /// Pre-#546; boundaries shifted toward the read start.
+    #[default]
+    Legacy,
+    /// The frame `escapepod-signal` produces now.
+    Current,
+}
+
+impl RefineFrame {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Current => "current",
+        }
+    }
+}
+
+/// What the bundle says about the data its model was trained on, as opposed
+/// to how its inputs are assembled. Every field is optional in the file;
+/// absent values mean what every bundle published before the keys existed was
+/// actually built with (rnabioco/escapepod-rs#551).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WaveformProvenance {
+    pub strand_policy: StrandPolicy,
+    pub molecule: Molecule,
+    /// `None`: unrecorded, not checked.
+    pub sample_rate: Option<u32>,
+    pub refine_revision: RefineFrame,
+    /// Whether the bundle stated `refine_revision` rather than defaulting it.
+    pub refine_revision_declared: bool,
+}
+
+impl WaveformProvenance {
+    /// Check the declared facts against the POD5 run infos. Refuses a sample
+    /// rate that differs, or a molecule the sequencing kit positively
+    /// contradicts. An unrecognised kit warns and passes.
+    pub fn check_runs(&self, runs: &[escapepod_signal::pod5::RunInfoData]) -> Result<()> {
+        for run in runs {
+            if let Some(want) = self.sample_rate
+                && u32::from(run.sample_rate) != want
+            {
+                bail!(
+                    "waveform_model.preprocessing.sample_rate is {want} Hz but run {} was \
+                     sampled at {} Hz; sample-defined windows and dwell features are \
+                     rate-specific, so this model would read a different stretch of signal",
+                    run.acquisition_id,
+                    run.sample_rate
+                );
+            }
+            match Molecule::of_kit(&run.sequencing_kit) {
+                Some(m) if m != self.molecule => bail!(
+                    "waveform_model.preprocessing.molecule is {:?} but run {} used kit {:?}, \
+                     which prepares {}; both are 9-mer tables, so the mismatch would score \
+                     without error",
+                    self.molecule.as_str(),
+                    run.acquisition_id,
+                    run.sequencing_kit,
+                    m.as_str()
+                ),
+                Some(_) => {}
+                None => tracing::warn!(
+                    "sequencing kit {:?} (run {}) is not recognised, so the bundle's \
+                     molecule {:?} could not be checked against it",
+                    run.sequencing_kit,
+                    run.acquisition_id,
+                    self.molecule.as_str()
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolve the four provenance keys; an unknown value is refused naming the
+/// key. Warns (does not refuse) when the refinement frame is not the current
+/// one, since the runtime refines live.
+fn resolve_provenance(p: &WaveformPreprocessing, refines: bool) -> Result<WaveformProvenance> {
+    let strand_policy = match p.strand_policy.as_deref() {
+        None | Some("forward") => StrandPolicy::Forward,
+        Some("both") => StrandPolicy::Both,
+        Some(o) => bail!(
+            "waveform_model.preprocessing.strand_policy is {o:?}; expected \"forward\" or \"both\""
+        ),
+    };
+    let molecule = match p.molecule.as_deref() {
+        None | Some("rna") => Molecule::Rna,
+        Some("dna") => Molecule::Dna,
+        Some(o) => {
+            bail!("waveform_model.preprocessing.molecule is {o:?}; expected \"rna\" or \"dna\"")
+        }
+    };
+    let refine_revision = match p.refine_revision.as_deref() {
+        None | Some("legacy") => RefineFrame::Legacy,
+        Some("current") => RefineFrame::Current,
+        Some(o) => bail!(
+            "waveform_model.preprocessing.refine_revision is {o:?}; expected \"legacy\" or \
+             \"current\""
+        ),
+    };
+    if let Some(0) = p.sample_rate {
+        bail!("waveform_model.preprocessing.sample_rate is 0; expected a rate in Hz");
+    }
+    if refines && refine_revision != RefineFrame::Current {
+        tracing::warn!(
+            "bundle refine_revision is {} ({}), but this runtime refines in the current \
+             frame (#546); the model will see boundaries it was not trained on",
+            refine_revision.as_str(),
+            if p.refine_revision.is_some() {
+                "declared"
+            } else {
+                "unrecorded, assumed legacy"
+            },
+        );
+    }
+    Ok(WaveformProvenance {
+        strand_policy,
+        molecule,
+        sample_rate: p.sample_rate,
+        refine_revision,
+        refine_revision_declared: p.refine_revision.is_some(),
+    })
+}
+
 /// Check the bundle's own declared tensor shapes against the geometry it
 /// declares beside them.
 ///
@@ -1914,6 +2099,7 @@ impl ChargingBundle {
 
         #[cfg(feature = "cuda")]
         let mut waveform_onnx_path: Option<PathBuf> = None;
+        let mut waveform_provenance: Option<WaveformProvenance> = None;
 
         let (scorer, waveform, kmer, scorer_sha256) = match variant {
             Variant::Gbm | Variant::FeatureNn => {
@@ -1968,6 +2154,10 @@ impl ChargingBundle {
                     .expect("the probe saw a `waveform_model` block");
                 let spec =
                     waveform_spec(wm, &meta.anchor, &[&c0, &c1], meta.adapter_window.as_ref())?;
+                waveform_provenance = Some(resolve_provenance(
+                    &wm.preprocessing,
+                    spec.refine.is_some(),
+                )?);
                 let kmer = kmer_table(if spec.refine.is_some() || spec.chunk.needs_levels() {
                     "the window geometry needs expected k-mer levels"
                 } else {
@@ -2067,6 +2257,7 @@ impl ChargingBundle {
                 reference_panel: aw.reference_panel,
                 verified_safe_to: aw.verified_safe_to,
             }),
+            waveform_provenance,
             #[cfg(feature = "cuda")]
             waveform_onnx_path,
         })
@@ -2805,6 +2996,123 @@ mod tests {
                 }))
                 .is_ok()
             );
+        }
+
+        fn prov(patch: impl Fn(&mut serde_json::Value)) -> Result<WaveformProvenance> {
+            let wm = block(patch);
+            resolve_provenance(&wm.preprocessing, true)
+        }
+
+        fn run(rate: u16, kit: &str) -> escapepod_signal::pod5::RunInfoData {
+            escapepod_signal::pod5::RunInfoData {
+                sample_rate: rate,
+                sequencing_kit: kit.into(),
+                acquisition_id: "acq".into(),
+                ..Default::default()
+            }
+        }
+
+        /// No keys: every published bundle, read as it always was.
+        #[test]
+        fn absent_provenance_keys_keep_the_old_meaning() {
+            let p = prov(|_| {}).unwrap();
+            assert_eq!(p.strand_policy, StrandPolicy::Forward);
+            assert_eq!(p.molecule, Molecule::Rna);
+            assert_eq!(p.sample_rate, None);
+            assert_eq!(p.refine_revision, RefineFrame::Legacy);
+            assert!(!p.refine_revision_declared);
+            assert!(p.check_runs(&[run(4000, "SQK-RNA004")]).is_ok());
+        }
+
+        #[test]
+        fn valid_provenance_keys_load() {
+            let p = prov(|v| {
+                let pp = &mut v["preprocessing"];
+                pp["strand_policy"] = "both".into();
+                pp["molecule"] = "dna".into();
+                pp["sample_rate"] = 5000.into();
+                pp["refine_revision"] = "current".into();
+            })
+            .unwrap();
+            assert_eq!(p.strand_policy, StrandPolicy::Both);
+            assert_eq!(p.molecule, Molecule::Dna);
+            assert_eq!(p.sample_rate, Some(5000));
+            assert_eq!(p.refine_revision, RefineFrame::Current);
+        }
+
+        #[test]
+        fn an_unknown_provenance_value_is_refused_naming_the_key() {
+            for (key, bad) in [
+                ("strand_policy", "reverse"),
+                ("molecule", "protein"),
+                ("refine_revision", "future"),
+            ] {
+                let err = prov(|v| v["preprocessing"][key] = bad.into())
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(key) && err.contains(bad), "{key}: {err}");
+            }
+            let err = prov(|v| v["preprocessing"]["sample_rate"] = 0.into())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("sample_rate"), "{err}");
+        }
+
+        /// A legacy-frame bundle still loads (alpha: warn, not refuse) and the
+        /// spec is built on the current frame regardless.
+        #[test]
+        fn a_legacy_refine_revision_loads_under_the_current_frame() {
+            let wm = block(|v| v["preprocessing"]["refine_revision"] = "legacy".into());
+            let spec = spec_of(&wm).unwrap();
+            assert_eq!(
+                spec.refine.unwrap().revision,
+                escapepod_signal::resquiggle::RefineRevision::Current
+            );
+            let p = resolve_provenance(&wm.preprocessing, true).unwrap();
+            assert_eq!(p.refine_revision, RefineFrame::Legacy);
+            assert!(p.refine_revision_declared);
+        }
+
+        #[test]
+        fn a_sample_rate_mismatch_with_the_run_is_refused() {
+            let p = prov(|v| v["preprocessing"]["sample_rate"] = 5000.into()).unwrap();
+            assert!(p.check_runs(&[run(5000, "")]).is_ok());
+            let err = p.check_runs(&[run(4000, "")]).unwrap_err().to_string();
+            assert!(err.contains("sample_rate") && err.contains("4000"), "{err}");
+        }
+
+        #[test]
+        fn a_molecule_the_kit_contradicts_is_refused() {
+            let rna = prov(|_| {}).unwrap();
+            let err = rna
+                .check_runs(&[run(5000, "SQK-LSK114")])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("molecule") && err.contains("SQK-LSK114"),
+                "{err}"
+            );
+            let dna = prov(|v| v["preprocessing"]["molecule"] = "dna".into()).unwrap();
+            assert!(dna.check_runs(&[run(5000, "SQK-LSK114")]).is_ok());
+            assert!(dna.check_runs(&[run(4000, "sqk-rna004")]).is_err());
+        }
+
+        /// Only a *known* kit can contradict a bundle.
+        #[test]
+        fn an_unknown_or_empty_kit_passes() {
+            let dna = prov(|v| v["preprocessing"]["molecule"] = "dna".into()).unwrap();
+            assert!(dna.check_runs(&[run(4000, "")]).is_ok());
+            assert!(dna.check_runs(&[run(4000, "FLO-FUTURE")]).is_ok());
+            assert_eq!(Molecule::of_kit("SQK-RNA002"), Some(Molecule::Rna));
+        }
+
+        /// The unknown-key refusal still holds for a key outside the set.
+        #[test]
+        fn a_key_outside_the_provenance_set_is_still_refused() {
+            let r = serde_json::from_str::<WaveformPreprocessing>(
+                r#"{"signal_norm":"median_mad","strand_polcy":"both"}"#,
+            );
+            assert!(r.is_err());
         }
 
         /// A negative iteration count means "no DP at all" on the reference

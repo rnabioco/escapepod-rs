@@ -494,6 +494,7 @@ pub fn classify_reads(
     pod5: &Pod5Index,
 ) -> Result<(Vec<ReadCall>, ClassifyStats)> {
     let spec = bundle.waveform_spec()?;
+    check_run_provenance(bundle, pod5)?;
     let net = bundle.waveform_net()?;
     let extractors = pod5.extractors()?;
     let no_chunk = no_chunk_reason(bundle);
@@ -533,6 +534,15 @@ pub fn classify_reads(
     calls.sort_by_key(|c| c.read_id);
     stats.no_calls.sort_by_key(|n| n.read_id);
     Ok((calls, stats))
+}
+
+/// Refuse a POD5 whose run info contradicts what the bundle declares it was
+/// trained on (sample rate, molecule; #551).
+pub fn check_run_provenance(bundle: &ChargingBundle, pod5: &Pod5Index) -> Result<()> {
+    match &bundle.waveform_provenance {
+        Some(p) => p.check_runs(&pod5.run_infos()),
+        None => Ok(()),
+    }
 }
 
 /// Run-level summary of the GPU/CPU parity check [`classify_reads_gpu`] runs
@@ -630,6 +640,7 @@ pub fn classify_reads_gpu(
     gpu: &crate::waveform_net_gpu::WaveformNetGpu,
 ) -> Result<(Vec<ReadCall>, ClassifyStats, GpuParitySummary)> {
     let spec = bundle.waveform_spec()?;
+    check_run_provenance(bundle, pod5)?;
     let cpu_fallback = bundle.waveform_net()?;
     let extractors = pod5.extractors()?;
     let no_chunk = no_chunk_reason(bundle);

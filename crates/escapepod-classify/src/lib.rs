@@ -81,7 +81,8 @@ pub use anchor::{
 pub use anchor::{JunctionCoords, SkipReason, finalize, query_positions, scan_record};
 pub use bundle::{
     Abstain, AbstainRule, Basecaller, Calibration, ChargingBundle, ChargingScorer, FeatureSpace,
-    OperatingPoint, WaveformSpec, WaveformTensor,
+    Molecule, OperatingPoint, RefineFrame, StrandPolicy, WaveformProvenance, WaveformSpec,
+    WaveformTensor,
 };
 pub use features::{FEAT_STATS, expected_levels_z, junction_features};
 #[cfg(feature = "fnn-onnx")]
