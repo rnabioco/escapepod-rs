@@ -287,6 +287,16 @@ impl Pod5Index {
     }
 
     /// Indexed reads (those of `wanted` that have signal).
+    /// The run infos of every indexed file, one entry per distinct run.
+    pub fn run_infos(&self) -> Vec<escapepod_signal::pod5::RunInfoData> {
+        let mut seen = HashSet::new();
+        self.readers
+            .iter()
+            .flat_map(|r| r.run_infos().iter().cloned())
+            .filter(|ri| seen.insert(ri.acquisition_id.clone()))
+            .collect()
+    }
+
     pub fn reads(&self) -> &HashMap<Uuid, Pod5ReadInfo> {
         &self.reads
     }
