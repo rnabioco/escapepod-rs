@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.37.0 (2026-12-13)
+
+### Added
+
+- **Bundle provenance keys in `waveform_model.preprocessing`** (#551). Four optional keys: `strand_policy` (`forward`|`both`), `molecule` (`rna`|`dna`), `sample_rate` (Hz) and `refine_revision` (`legacy`|`current`). Absent means what every published bundle was built with (forward, `rna`, unchecked, `legacy`), so existing bundles load and score unchanged; an unknown value is refused naming the key. Parsed values are on `ChargingBundle::waveform_provenance`. Enforcement: a `sample_rate` that differs from the POD5 run info is refused; a `molecule` that the run's sequencing kit positively contradicts (e.g. `SQK-LSK114` against an `rna` bundle) is refused, while an unknown kit warns; a `legacy`/absent `refine_revision` warns, since the runtime refines in the current frame (#546) and there is no switch back.
+- **Reverse-strand orientation for the windowed scan** (#550). A bundle that declares `strand_policy: "both"` now has minus-strand records oriented into read order (read sequence and reference reverse-complemented, CIGAR reversed, anchor counted from the far end; `mv`/`ts`/`ns` and signal never turn) instead of filtered. Forward-only and undeclared bundles are unchanged. `waveform::scan_bam_with` takes the policy; `scan_bam` stays forward-only.
+- **`SkipReason::ReverseStrand`**, separate from `Filtered`, so a run reports how many reads a forward-only bundle excluded.
+- **`escapepod_signal::orientation`** (`orient_alignment`, `reverse_complement`, `reference_position`) and Python `escapepod.orient_alignment(seq, cigar, reference, is_reverse)`. Forward records are returned unchanged and orienting twice returns the input. Not yet covered: a registration test on real minus-strand DNA signal and a per-read comparison against leech's `predict`; both need a DNA R10.4.1 fixture.
+
 ## 0.36.0 (2026-12-12)
 
 ### Fixed
