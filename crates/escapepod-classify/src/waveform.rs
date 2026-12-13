@@ -538,6 +538,7 @@ pub fn classify_reads(
 
 /// Refuse a POD5 whose run info contradicts what the bundle declares it was
 /// trained on (sample rate, molecule; #551).
+#[cfg(feature = "waveform-onnx")]
 pub fn check_run_provenance(bundle: &ChargingBundle, pod5: &Pod5Index) -> Result<()> {
     match &bundle.waveform_provenance {
         Some(p) => p.check_runs(&pod5.run_infos()),
