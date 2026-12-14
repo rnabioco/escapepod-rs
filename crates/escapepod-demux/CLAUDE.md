@@ -50,6 +50,7 @@ Wrap in `srun -p rna -c 32 --mem=32G pixi run …` (root "Build baseline and SLU
 | var | effect | default | tested/doc |
 |---|---|---|---|
 | `ESCAPEPOD_CNN_GPU_BATCH_ELEMS` | rows×len per ort call (else VRAM/5500, clamped 2M–64M) | derived | no / in-code |
+| `ESCAPEPOD_GPU_MEM_LIMIT_MB` | cap each ort CUDA session's arena, MiB (`ort_ep.rs`) | unset | A30 sweep / CHANGELOG |
 | `ESCAPEPOD_TEST_ADAPTER_ONNX` | enables `adapter_cnn_batch_parity` | unset → skip | test-only |
 | `ESCAPEPOD_CNN_MARGIN` | **retired**; historical mention only, `adapter_cnn.rs:411` | — | — |
 CRF levers: `crf/CLAUDE.md`.

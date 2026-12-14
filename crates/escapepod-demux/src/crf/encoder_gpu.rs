@@ -157,23 +157,91 @@ pub const DEVICE_ROW_BUDGET: usize = 1024;
 /// overlap pays for itself, which is the flat sweep above.
 pub const DEFAULT_WORKERS_PER_DEVICE: usize = 2;
 
+/// What bounds the rows one encoder may send per call, besides its share of
+/// [`DEVICE_ROW_BUDGET`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowLimits {
+    /// Rows the whole device can hold across every worker sharing it.
+    device: usize,
+    /// Rows one onnxruntime session's arena can hold (`gpu_mem_limit`); the cap
+    /// is per session, so it does not divide by the worker count.
+    session: usize,
+}
+
+impl RowLimits {
+    /// No information about the device: today's behaviour exactly.
+    const UNBOUNDED: Self = Self {
+        device: DEVICE_ROW_BUDGET,
+        session: usize::MAX,
+    };
+}
+
+/// Peak onnxruntime arena bytes per read, in units of one read's score tensor
+/// (`t_len * n_score * 4`). Measured on an A30 with the ldx32 bundle by capping
+/// the arena (`ESCAPEPOD_GPU_MEM_LIMIT_MB`): 512 rows ran at a 4 GiB cap and
+/// not at 3 GiB, i.e. 4.0–5.3 score tensors per read. Six leaves headroom for a
+/// bundle with a wider recurrence; the halve-and-retry still backstops a wrong
+/// guess, and this only has to be right enough that the first batch usually
+/// fits.
+const ARENA_SCORE_MULTIPLE: usize = 6;
+
+/// Share of a device's memory the encoder plans to use. The rest is the CUDA
+/// context, cuDNN workspaces, the boundary-CNN session, and the lattice decode's
+/// own allocations — none of which the arena cap or this estimate sees.
+const VRAM_SHARE_PERCENT: usize = 40;
+
+/// Below this, splitting costs more in per-call overhead than the memory is
+/// worth; a device that cannot host this many rows needs fewer workers.
+const MIN_ROWS: usize = 64;
+
+/// Rows that fit in `bytes` of device memory, at the planned share, for reads
+/// whose scores are `t_len * n_score` floats. Never below [`MIN_ROWS`], never
+/// above [`DEVICE_ROW_BUDGET`] — on a 24 GB card this clamps to the 1024 the
+/// pipeline was tuned at, so nothing changes where it already worked.
+fn rows_for_bytes(bytes: usize, t_len: usize, n_score: usize) -> usize {
+    let per_row = ARENA_SCORE_MULTIPLE
+        .saturating_mul(t_len)
+        .saturating_mul(n_score)
+        .saturating_mul(4)
+        .max(1);
+    (bytes / 100 * VRAM_SHARE_PERCENT / per_row).clamp(MIN_ROWS, DEVICE_ROW_BUDGET)
+}
+
+/// Limits for `device` given what this process can learn about it before a
+/// batch has run. Each part that cannot be learned stays unbounded.
+fn row_limits(device: i32, t_len: usize, n_score: usize) -> RowLimits {
+    let mut limits = RowLimits::UNBOUNDED;
+    #[cfg(feature = "gpu")]
+    if let Some(total) = crate::cuda::total_mem_bytes(device) {
+        limits.device = rows_for_bytes(total, t_len, n_score);
+    }
+    if let Some(cap) = crate::ort_ep::mem_limit_bytes() {
+        limits.session = rows_for_bytes(cap, t_len, n_score);
+    }
+    let _ = device;
+    limits
+}
+
 /// Reads per onnxruntime call before splitting, for one encoder that shares its
 /// device with `workers_on_device - 1` others.
 ///
-/// LSTM activations scale with `rows * t_len * features * layers`, which this
-/// cannot see, so the result is still a starting guess: a batch that hits a
-/// device out-of-memory error is halved and retried, exactly as the boundary-CNN
-/// GPU path does.
+/// The starting point is the device's memory (see [`rows_for_bytes`]), then the
+/// per-session cap if one is set. It is still a guess — LSTM activations scale
+/// with the model's width and depth, which this cannot see — so a batch that
+/// hits a device out-of-memory error is halved and retried, and the encoder
+/// remembers the size that worked ([`CrfEncoderGpu::lower_batch_rows`]).
 ///
-/// `ESCAPEPOD_CRF_GPU_BATCH_ROWS` overrides it and is **per worker, not per
-/// device** — raising it with several workers per device is how you reproduce
-/// the failure above.
-fn resolve_batch_rows(workers_on_device: usize) -> usize {
-    /// Below this, splitting costs more in per-call overhead than the memory is
-    /// worth; a device that cannot host this many rows needs fewer workers.
-    const MIN_ROWS: usize = 64;
-    escapepod_signal::pod5::env::positive_usize("ESCAPEPOD_CRF_GPU_BATCH_ROWS")
-        .unwrap_or_else(|| (DEVICE_ROW_BUDGET / workers_on_device.max(1)).max(MIN_ROWS))
+/// `ESCAPEPOD_CRF_GPU_BATCH_ROWS` overrides all of it and is **per worker, not
+/// per device** — raising it with several workers per device is how you
+/// reproduce the failure above.
+fn resolve_batch_rows(workers_on_device: usize, limits: RowLimits) -> usize {
+    escapepod_signal::pod5::env::positive_usize("ESCAPEPOD_CRF_GPU_BATCH_ROWS").unwrap_or_else(
+        || {
+            (limits.device / workers_on_device.max(1))
+                .min(limits.session)
+                .max(MIN_ROWS)
+        },
+    )
 }
 
 /// Batched CTC-CRF basecaller backed by onnxruntime + CUDA.
@@ -191,6 +259,9 @@ pub struct CrfEncoderGpu {
     /// — see [`Self::share_device_with`]. Written once at start-up, read per
     /// batch, so `Relaxed` is all the ordering this needs.
     batch_rows: std::sync::atomic::AtomicUsize,
+    /// What this device and its arena cap allow, fixed at load; `share_device_with`
+    /// re-divides it once the worker count is known.
+    limits: RowLimits,
     /// Batched lattice decode on the device. `None` falls back to the rayon CPU
     /// decode — correct either way, but the CPU decode is ~66% of this path's
     /// host cost, so which one is running is worth reporting rather than
@@ -333,6 +404,7 @@ impl CrfEncoderGpu {
         let zero_copy = lattice.is_some()
             && escapepod_signal::pod5::env::flag_default_on("ESCAPEPOD_CRF_GPU_ZEROCOPY");
 
+        let limits = row_limits(device, meta.t_len(), layout.n_score);
         let mut encoder = Self {
             session: Mutex::new(session),
             meta,
@@ -351,7 +423,9 @@ impl CrfEncoderGpu {
             // is the wrong default.
             batch_rows: std::sync::atomic::AtomicUsize::new(resolve_batch_rows(
                 DEFAULT_WORKERS_PER_DEVICE,
+                limits,
             )),
+            limits,
             lattice,
             ref_scan: Mutex::new(None),
             decode_fallback,
@@ -393,6 +467,31 @@ impl CrfEncoderGpu {
         self.lattice.is_some()
     }
 
+    /// Remember that `rows` rows fit and the batch above them did not.
+    ///
+    /// The halve-and-retry sites split a failing batch and then forget, so
+    /// without this every later batch starts at the original `batch_rows`, fails
+    /// the same way and halves again: one failed attempt per batch for the whole
+    /// run. On a 12 GB card that was ~18,000 allocation failures at 512 rows
+    /// (#557), and each failed attempt fragments the arena the retry is trying
+    /// to rely on. `fetch_min` makes the lowering monotone and race-free across
+    /// workers; it never raises the size back, because an OOM that was transient
+    /// (another process holding the card) is indistinguishable from a real one
+    /// and the cost of staying small is a few percent of throughput.
+    fn lower_batch_rows(&self, rows: usize) {
+        let rows = rows.max(1);
+        let prev = self
+            .batch_rows
+            .fetch_min(rows, std::sync::atomic::Ordering::Relaxed);
+        if rows < prev {
+            tracing::warn!(
+                from = prev,
+                to = rows,
+                "GPU encoder ran out of device memory; lowering rows per call"
+            );
+        }
+    }
+
     /// Rows this encoder sends to the device per call.
     pub fn batch_rows(&self) -> usize {
         self.batch_rows.load(std::sync::atomic::Ordering::Relaxed)
@@ -409,7 +508,7 @@ impl CrfEncoderGpu {
     /// overriding it is how you deliberately trade one against the other.
     pub fn share_device_with(&self, workers: usize) {
         self.batch_rows.store(
-            resolve_batch_rows(workers),
+            resolve_batch_rows(workers, self.limits),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -529,6 +628,7 @@ impl CrfEncoderGpu {
         match self.try_run_batch(rows) {
             Err(CrfError::Run(msg)) if is_oom(&msg) && rows.len() > 1 => {
                 let half = rows.len().div_ceil(2);
+                self.lower_batch_rows(half);
                 let mut first = self.run_batch(&rows[..half])?;
                 first.extend(self.run_batch(&rows[half..])?);
                 Ok(first)
@@ -783,6 +883,7 @@ impl CrfEncoderGpu {
             // what handles it, and it shrinks the encode at the same time.
             Err(CrfError::Run(msg) | CrfError::Decode(msg)) if is_oom(&msg) && rows.len() > 1 => {
                 let half = rows.len().div_ceil(2);
+                self.lower_batch_rows(half);
                 let mut first = self.run_and_decode(&rows[..half], backend)?;
                 first.extend(self.run_and_decode(&rows[half..], backend)?);
                 Ok(first)
@@ -850,6 +951,7 @@ impl CrfEncoderGpu {
         match self.try_run_and_decode_with_refs(rows, backend, chains) {
             Err(CrfError::Run(msg) | CrfError::Decode(msg)) if is_oom(&msg) && rows.len() > 1 => {
                 let half = rows.len().div_ceil(2);
+                self.lower_batch_rows(half);
                 let mut first = self.run_and_decode_with_refs(&rows[..half], backend, chains)?;
                 first.extend(self.run_and_decode_with_refs(&rows[half..], backend, chains)?);
                 Ok(first)
@@ -1128,7 +1230,7 @@ mod tests {
     fn batch_rows_honours_the_env_override() {
         // Default when unset/garbage; the env var is process-global so this
         // only asserts the parse rules, not a specific ambient value.
-        assert!(resolve_batch_rows(1) > 0);
+        assert!(resolve_batch_rows(1, RowLimits::UNBOUNDED) > 0);
     }
 
     /// The whole point of the budget: N workers on one device must not ask it
@@ -1142,7 +1244,8 @@ mod tests {
         if std::env::var("ESCAPEPOD_CRF_GPU_BATCH_ROWS").is_ok() {
             return;
         }
-        let one = resolve_batch_rows(1);
+        let one = resolve_batch_rows(1, RowLimits::UNBOUNDED);
+        let resolve_batch_rows = |w| resolve_batch_rows(w, RowLimits::UNBOUNDED);
         assert_eq!(one, DEVICE_ROW_BUDGET);
         // The out-of-the-box default assumes the fused layout, so a caller that
         // never calls `share_device_with` keeps the 512 rows it had before this
@@ -1159,5 +1262,63 @@ mod tests {
         }
         // ...but never split so far that per-call overhead dominates.
         assert_eq!(resolve_batch_rows(1024), 64);
+    }
+
+    /// One read's scores for the ldx32 bundle: 300 timesteps x 1280.
+    const T: usize = 300;
+    const N: usize = 1280;
+    const GIB: usize = 1 << 30;
+
+    /// The tuned configuration must survive: a 24 GB card still gets the 1024
+    /// rows the pipeline was benchmarked at, and an 80 GB one no more.
+    #[test]
+    fn rows_for_bytes_keeps_the_tuned_budget_on_big_cards() {
+        assert_eq!(rows_for_bytes(24 * GIB, T, N), DEVICE_ROW_BUDGET);
+        assert_eq!(rows_for_bytes(80 * GIB, T, N), DEVICE_ROW_BUDGET);
+    }
+
+    /// A 12 GB card (#557) gets fewer rows than 512 per worker, and a tiny one
+    /// bottoms out at the floor instead of zero.
+    #[test]
+    fn rows_for_bytes_shrinks_for_small_cards() {
+        let twelve = rows_for_bytes(12 * GIB, T, N);
+        assert!(twelve < DEVICE_ROW_BUDGET, "{twelve}");
+        assert!(twelve / DEFAULT_WORKERS_PER_DEVICE < 512, "{twelve}");
+        assert_eq!(rows_for_bytes(GIB / 4, T, N), MIN_ROWS);
+    }
+
+    /// Monotone in memory, so a bigger card never plans a smaller batch.
+    #[test]
+    fn rows_for_bytes_is_monotone() {
+        let mut last = 0;
+        for gib in 1..=32 {
+            let r = rows_for_bytes(gib * GIB, T, N);
+            assert!(r >= last, "{gib} GiB -> {r} < {last}");
+            last = r;
+        }
+    }
+
+    /// The per-session cap does not divide by workers (each session has its own
+    /// arena), the device budget does, and the smaller of the two wins.
+    #[test]
+    fn session_cap_is_not_divided_by_workers() {
+        // Presence check only; the env override is defined to win.
+        #[allow(clippy::disallowed_methods)]
+        if std::env::var("ESCAPEPOD_CRF_GPU_BATCH_ROWS").is_ok() {
+            return;
+        }
+        let l = RowLimits {
+            device: 1024,
+            session: 300,
+        };
+        assert_eq!(resolve_batch_rows(1, l), 300);
+        assert_eq!(resolve_batch_rows(2, l), 300);
+        assert_eq!(resolve_batch_rows(8, l), 128);
+        // ...and the floor still holds when the cap is tiny.
+        let tiny = RowLimits {
+            device: 1024,
+            session: 10,
+        };
+        assert_eq!(resolve_batch_rows(2, tiny), MIN_ROWS);
     }
 }

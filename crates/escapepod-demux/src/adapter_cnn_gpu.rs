@@ -50,7 +50,12 @@ fn resolve_batch_elems(device: i32) -> usize {
     if let Some(n) = escapepod_signal::pod5::env::positive_usize("ESCAPEPOD_CNN_GPU_BATCH_ELEMS") {
         return n;
     }
-    batch_elems_for(device, cuda_total_mem_bytes, BYTES_PER_ELEM, FALLBACK)
+    batch_elems_for(
+        device,
+        crate::cuda::total_mem_bytes,
+        BYTES_PER_ELEM,
+        FALLBACK,
+    )
 }
 
 /// Budget for `device`, with the VRAM query injected so a test can check which
@@ -73,21 +78,6 @@ fn batch_elems_for(
 /// session handle, so re-panicking in every later caller only buries the cause.
 fn lock_session<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Total memory (bytes) of CUDA device `device` — the ordinal the session is
-/// pinned to, after `CUDA_VISIBLE_DEVICES`. `None` if the driver/device can't
-/// be queried.
-fn cuda_total_mem_bytes(device: i32) -> Option<usize> {
-    use cudarc::driver::result;
-    // SAFETY: these are read-only CUDA driver queries. `cuInit` is idempotent
-    // (ort also initializes the driver) and device-property queries need no
-    // context; any failure just yields `None` (we fall back to a fixed cap).
-    unsafe {
-        result::init().ok()?;
-        let dev = result::device::get(device).ok()?;
-        result::device::total_mem(dev).ok()
-    }
 }
 
 /// Batched boundary-CNN adapter-end detector backed by onnxruntime + CUDA.
