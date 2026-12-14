@@ -712,6 +712,76 @@ impl Reader {
         )
     }
 
+    /// Drop this process's mapping of the pages that hold `signal_rows`'
+    /// compressed bytes, so a single pass over a large file does not leave the
+    /// whole file in the resident set.
+    ///
+    /// The reader maps the entire file, and a mapped page stays counted in
+    /// `VmRSS` (as `RssFile`) after its last touch until the mapping goes away
+    /// or the kernel needs the memory. `MADV_SEQUENTIAL`, set at open, widens
+    /// readahead but never drops anything behind the read position, so a
+    /// front-to-back pass ends with the file's size resident. Call this once a
+    /// read's signal has been decoded to keep the resident share to what is
+    /// still in use.
+    ///
+    /// This is advice about *this process's page tables* only. The page cache
+    /// and the file are untouched, bytes already borrowed from the reader stay
+    /// valid, and reading a released row again simply faults it back in, so it
+    /// is always safe to call, merely wasteful for a row that is read again. A
+    /// page shared with a neighbouring read is released too and re-faulted if
+    /// that read is decoded later. Rows are rounded outward to whole pages.
+    ///
+    /// A no-op off Unix, and for a file with no parseable signal footer.
+    ///
+    /// ```no_run
+    /// # use escapepod_pod5::Reader;
+    /// let reader = Reader::open("reads.pod5")?;
+    /// let mut signal = Vec::new();
+    /// for read in reader.reads()? {
+    ///     let read = read?;
+    ///     reader.get_signal_into(&read.signal_rows, &mut signal)?;
+    ///     reader.release_signal_rows(&read.signal_rows)?;
+    /// }
+    /// # Ok::<(), escapepod_pod5::Error>(())
+    /// ```
+    pub fn release_signal_rows(&self, signal_rows: &[u64]) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let Some(footer) = self.signal_ipc_footer() else {
+                return Ok(());
+            };
+            let table = self.signal_table_bytes()?;
+            let base = self.mmap.as_ptr() as usize;
+            for &row in signal_rows {
+                let chunk = footer.extract_signal_row(row, table)?;
+                // `chunk.signal` borrows from `table`, which borrows from the
+                // mapping, so this is an offset into the mapping.
+                let start = chunk.signal.as_ptr() as usize - base;
+                let len = chunk.signal.len();
+                if len == 0 {
+                    continue;
+                }
+                // SAFETY: the mapping is read-only and file-backed, so
+                // `MADV_DONTNEED` only discards this process's page-table
+                // entries for it; the next access faults the same bytes back
+                // in from the page cache. No data is lost and no reference
+                // into the mapping is invalidated. The range lies inside the
+                // mapping (it is a slice of it), and memmap2 rounds the start
+                // down to a page boundary itself.
+                unsafe {
+                    self.mmap.unchecked_advise_range(
+                        memmap2::UncheckedAdvice::DontNeed,
+                        start,
+                        len,
+                    )?;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = signal_rows;
+        Ok(())
+    }
+
     /// Like [`Self::get_signal`] but decodes at most the first `max_samples`
     /// samples of the read — identical to `get_signal(..)[..max_samples]`, and
     /// shorter when the read is.
