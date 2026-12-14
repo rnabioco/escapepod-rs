@@ -551,23 +551,37 @@ pub fn classify_reads(
     }
     let reads = sorted_reads(anchored, pod5);
 
+    // Reads go to the workers a chunk at a time so a chunk's mapped POD5 pages
+    // are released together, once every read in it is decoded — see
+    // `Pod5Index::release_reads` for why not per read.
+    const RELEASE_CHUNK: usize = 64;
     let outcomes: Vec<Outcome> = reads
-        .par_iter()
-        .map(|read| {
-            let Some(info) = pod5.reads().get(&read.read_id) else {
-                return Ok(Outcome::None(no_call(read, NoCallReason::NoSignal)));
-            };
-            let raw = signal_adc(info, &extractors)?;
-            if raw.len() as i64 != read.ns {
-                return Ok(Outcome::None(no_call(read, NoCallReason::NsMismatch)));
-            }
-            let Some(chunk) = assemble_chunk(bundle.kmer.as_ref(), spec, read, &raw) else {
-                return Ok(Outcome::None(no_call(read, no_chunk)));
-            };
-            let logit = net.logit(&chunk, spec)?;
-            Ok(Outcome::Call(call_from_logit(read, spec, logit)))
+        .par_chunks(RELEASE_CHUNK)
+        .map(|chunk| -> Result<Vec<Outcome>> {
+            let outs = chunk
+                .iter()
+                .map(|&read| -> Result<Outcome> {
+                    let Some(info) = pod5.reads().get(&read.read_id) else {
+                        return Ok(Outcome::None(no_call(read, NoCallReason::NoSignal)));
+                    };
+                    let raw = signal_adc(info, &extractors)?;
+                    if raw.len() as i64 != read.ns {
+                        return Ok(Outcome::None(no_call(read, NoCallReason::NsMismatch)));
+                    }
+                    let Some(chunk) = assemble_chunk(bundle.kmer.as_ref(), spec, read, &raw) else {
+                        return Ok(Outcome::None(no_call(read, no_chunk)));
+                    };
+                    let logit = net.logit(&chunk, spec)?;
+                    Ok(Outcome::Call(call_from_logit(read, spec, logit)))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            pod5.release_reads(chunk.iter().map(|r| &r.read_id));
+            Ok(outs)
         })
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<Vec<Outcome>>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
 
     let mut stats = ClassifyStats::default();
     let mut calls = Vec::with_capacity(outcomes.len());
@@ -921,6 +935,8 @@ pub fn classify_reads_gpu(
                             Ok(Prepared::Ready(read, chunk))
                         })
                         .collect::<Result<_>>()?;
+                    // The whole prep burst is decoded; drop its mapped pages.
+                    pod5.release_reads(raw.iter().map(|r| &r.read_id));
 
                     for p in prepared {
                         match p {

@@ -2455,6 +2455,11 @@ fn fill_shard(
                 .map(|(i, r)| (i, r.signal_rows.clone()))
                 .collect();
             let bulk = reader.get_compressed_signal_bulk(&keyed)?;
+            // Single forward pass: the bytes are copied out, so drop the
+            // mapped pages behind us rather than end with the file resident.
+            for (_, rows) in &keyed {
+                let _ = reader.release_signal_rows(rows);
+            }
             let decoded: Vec<Option<Vec<i16>>> = bulk
                 .par_iter()
                 .map(|(_, chunks)| {
@@ -3897,6 +3902,11 @@ fn produce_gpu(
                     .map(|(i, r)| (i, r.signal_rows.clone()))
                     .collect();
                 let bulk = reader.get_compressed_signal_bulk(&keyed)?;
+                // Single forward pass: the bytes are copied out, so drop the
+                // mapped pages behind us rather than end with the file resident.
+                for (_, rows) in &keyed {
+                    let _ = reader.release_signal_rows(rows);
+                }
 
                 type Prepped = (
                     ReadData,

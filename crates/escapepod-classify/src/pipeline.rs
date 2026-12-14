@@ -329,6 +329,26 @@ impl Pod5Index {
         self.readers.len()
     }
 
+    /// Drop this process's mapped pages behind the signal of `read_ids`, so a
+    /// forward pass over a large POD5 does not end with the file's size
+    /// resident.
+    ///
+    /// Call it once per *chunk*, after every read in it has been decoded, not
+    /// per read: reads are visited in [`Self::storage_key`] order, so
+    /// neighbours often share an edge page, and releasing after each read
+    /// would drop a page the next one faults straight back in. Advice only —
+    /// the page cache and the calls are untouched, ids this index does not
+    /// hold are skipped, and a failure is ignored since it cannot change a call.
+    pub fn release_reads<'a>(&self, read_ids: impl IntoIterator<Item = &'a Uuid>) {
+        for id in read_ids {
+            if let Some(info) = self.reads.get(id)
+                && let Some(reader) = self.readers.get(info.reader_idx)
+            {
+                let _ = reader.release_signal_rows(&info.signal_rows);
+            }
+        }
+    }
+
     /// One signal extractor per file, for parallel on-demand extraction.
     pub fn extractors(&self) -> Result<Vec<escapepod_signal::pod5::SignalExtractor<'_>>> {
         Ok(self
@@ -675,6 +695,8 @@ pub fn classify_reads(
                 let grid = feature_grid_at(&recipe, read, &coords, &sig_pa);
                 to_score.push((i, bundle.select_columns(&grid)?));
             }
+            // Every signal in the chunk is decoded; drop its mapped pages.
+            pod5.release_reads(chunk.iter().map(|r| &r.read_id));
             if !to_score.is_empty() {
                 let cols: Vec<&[f64]> = to_score.iter().map(|(_, c)| c.as_slice()).collect();
                 let ps = predictor.p_positive_batch(&cols)?;

@@ -234,6 +234,11 @@ pub fn run(args: FingerprintArgs) -> anyhow::Result<()> {
                 .map(|(i, r)| (i, r.signal_rows.clone()))
                 .collect();
             let bulk = reader.get_compressed_signal_bulk(&keyed)?;
+            // Single forward pass: the bytes are copied out, so drop the
+            // mapped pages behind us rather than end with the file resident.
+            for (_, rows) in &keyed {
+                let _ = reader.release_signal_rows(rows);
+            }
 
             let batch_fps: Vec<ReadFingerprint> = bulk
                 .par_iter()
