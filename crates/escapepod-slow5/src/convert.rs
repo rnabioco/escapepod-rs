@@ -496,7 +496,15 @@ pub fn pod5_to_slow5(
                     .max(POD5_FETCH_MIN_READS);
                 let chunks: Vec<_> = req
                     .par_chunks(per)
-                    .map(|part| inp.reader.get_compressed_signal_bulk(part))
+                    .map(|part| {
+                        let bulk = inp.reader.get_compressed_signal_bulk(part)?;
+                        // Forward sweep over a large file: drop the mapped
+                        // pages behind it (advice only; bytes are copied out).
+                        for (_, rows) in part {
+                            let _ = inp.reader.release_signal_rows(rows);
+                        }
+                        Ok(bulk)
+                    })
                     .collect::<escapepod_pod5::Result<Vec<_>>>()?
                     .into_iter()
                     .flatten()

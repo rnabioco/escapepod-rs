@@ -420,6 +420,11 @@ fn produce_blocks(
                 .map(|(i, r)| (i, r.signal_rows.clone()))
                 .collect();
             let bulk = reader.get_compressed_signal_bulk(&keyed)?;
+            // Single forward pass: the bytes are copied out, so drop the
+            // mapped pages behind us rather than end with the file resident.
+            for (_, rows) in &keyed {
+                let _ = reader.release_signal_rows(rows);
+            }
 
             // Signal decompression, calibration and standardisation are all
             // CPU work and independent per read, so they fan out here; the
