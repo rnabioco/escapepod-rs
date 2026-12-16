@@ -2,8 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- **GPU demux no longer dies on a card smaller than 24 GB** (#557). Three changes, found by capping onnxruntime's arena on an A30 until it reproduced the report (`GPU encoder (worker 0): failed to run inference`). (1) The CRF encoder now sizes its starting batch from the device's memory (about 40% of VRAM over six score tensors per read, clamped to 64-1024 rows), where it was a fixed 1024-row budget tuned on 24 GB; a 24 GB card is unchanged at 512 rows per worker. (2) A batch that runs out of device memory now lowers the encoder's batch size for the rest of the run, where it used to halve that one batch and start the next at the original size, failing once per batch for the whole run. (3) `is_oom` now recognises the arena's other wording, `Available memory of N is smaller than requested bytes of M`, which is what it says at a `gpu_mem_limit`; unrecognised, it skipped halve-and-retry entirely. Calls are byte-identical to an uncapped run at 8, 4, 3 and 2 GB.
+
 ### Added
 
+- **`ESCAPEPOD_GPU_MEM_LIMIT_MB`** caps each onnxruntime CUDA session's arena, so a large card can stand in for a small one when reproducing out-of-memory behaviour. Per session, not per process; it does not bound cuDNN workspaces or the lattice decode's own allocations. Nothing needs setting for normal use.
 - **`cargo binstall` metadata for `escapepod-cli`.** `[package.metadata.binstall]` points at the Release's `escpod-v<version>-<target>.tar.gz` tarballs (binary at the archive root), so binstall downloads the prebuilt musl/macOS binary instead of compiling. The glibc GPU tarball is never picked by default. Takes effect for `cargo binstall --git https://github.com/rnabioco/escapepod-rs escapepod-cli`; by name (`cargo binstall escapepod-cli`) it needs the crate on crates.io, which none of the workspace crates are yet.
 
 ## 0.37.0 (2026-12-13)

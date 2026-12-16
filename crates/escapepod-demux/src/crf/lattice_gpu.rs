@@ -839,6 +839,12 @@ pub(super) fn is_oom(msg: &str) -> bool {
         || m.contains("cudaerrormemoryallocation")
         // onnxruntime's BFC arena, which never says "out of memory" at all.
         || m.contains("failed to allocate")
+        // The same arena's *limit* check, worded differently: with a
+        // `gpu_mem_limit` set (`ESCAPEPOD_GPU_MEM_LIMIT_MB`) the arena refuses
+        // before the device does, as "Available memory of N is smaller than
+        // requested bytes of M". Missing it killed a run at a 3 GB cap on its
+        // first batch (#557) instead of halving.
+        || m.contains("smaller than requested bytes")
 }
 
 #[cfg(test)]
@@ -850,6 +856,11 @@ mod tests {
         assert!(is_oom("CUDA_ERROR_OUT_OF_MEMORY"));
         assert!(is_oom(
             "DriverError(CUDA_ERROR_OUT_OF_MEMORY, out of memory)"
+        ));
+        assert!(is_oom(
+            "bfc_arena.cc:359 void* onnxruntime::BFCArena::AllocateRawInternal(size_t, bool, \
+             onnxruntime::Stream*) Available memory of 470396160 is smaller than requested \
+             bytes of 786432000"
         ));
         assert!(!is_oom("invalid device ordinal"));
     }

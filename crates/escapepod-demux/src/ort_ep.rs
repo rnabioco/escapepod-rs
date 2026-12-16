@@ -66,6 +66,21 @@ pub fn require_cuda() {
     REQUIRE_CUDA.store(true, Ordering::Relaxed);
 }
 
+/// Env var capping the device memory onnxruntime's arena may take, in MiB.
+pub(crate) const MEM_LIMIT_ENV: &str = "ESCAPEPOD_GPU_MEM_LIMIT_MB";
+
+/// The cap from [`MEM_LIMIT_ENV`], in bytes, or `None` when unset.
+///
+/// Applied per session as onnxruntime's `gpu_mem_limit`, so it makes a large
+/// card behave like a smaller one: the arena fails at the cap exactly as it
+/// would on a card of that size, which is how a 12 GB failure (#557) is
+/// reproduced on a 24 GB A30. It bounds the *arena* only — cuDNN workspaces,
+/// the CUDA context and cudarc's own allocations (lattice decode) sit outside
+/// it — so leave headroom rather than setting it to the card's size.
+pub(crate) fn mem_limit_bytes() -> Option<usize> {
+    escapepod_signal::pod5::env::positive_usize(MEM_LIMIT_ENV).map(|mb| mb.saturating_mul(1 << 20))
+}
+
 /// Execution providers for a CUDA session on a given device ordinal, in
 /// preference order.
 ///
@@ -131,10 +146,13 @@ pub fn require_cuda() {
 /// recognised all 409 of those failures and still could not save the run,
 /// because by then the context was wedged.
 pub(crate) fn cuda_providers_on(device_id: i32) -> [ExecutionProviderDispatch; 1] {
-    let cuda = CUDA::default()
+    let mut cuda = CUDA::default()
         .with_device_id(device_id)
-        .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
-        .build();
+        .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested);
+    if let Some(limit) = mem_limit_bytes() {
+        cuda = cuda.with_memory_limit(limit);
+    }
+    let cuda = cuda.build();
     // `error_on_failure()` flips ort's `apply_execution_providers` from
     // "log and try the next provider" to "return the registration error", which
     // surfaces out of `commit_from_file` as an ordinary session-build failure.

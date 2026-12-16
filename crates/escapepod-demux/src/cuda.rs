@@ -68,3 +68,28 @@ pub fn device_visible() -> bool {
     static VISIBLE: OnceLock<bool> = OnceLock::new();
     *VISIBLE.get_or_init(|| visible_device_count().unwrap_or(0) > 0)
 }
+
+/// Total memory (bytes) of CUDA device `device`, an ordinal into the *visible*
+/// devices (so it honours `CUDA_VISIBLE_DEVICES`). `None` when the driver or the
+/// device cannot be queried; callers then fall back to a fixed size.
+///
+/// Total, not free: `cuMemGetInfo` needs a current context, and the point of
+/// sizing a batch is to do it before one exists. Another process holding the
+/// card is what the halve-and-retry backstop is for.
+pub(crate) fn total_mem_bytes(device: i32) -> Option<usize> {
+    use cudarc::driver::result;
+    // Same guard as `visible_device_count`: cudarc panics rather than errors
+    // when no driver library can be found at all.
+    // SAFETY: `is_culib_present` only tries to dlopen by name.
+    if !unsafe { cudarc::driver::sys::is_culib_present() } {
+        return None;
+    }
+    // SAFETY: read-only driver queries. `cuInit` is idempotent (ort also
+    // initialises the driver) and device-property queries need no context; any
+    // failure just yields `None`.
+    unsafe {
+        result::init().ok()?;
+        let dev = result::device::get(device).ok()?;
+        result::device::total_mem(dev).ok()
+    }
+}
