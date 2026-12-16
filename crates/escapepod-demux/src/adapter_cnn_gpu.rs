@@ -91,6 +91,8 @@ pub struct AdapterCnnGpu {
     config: AdapterCnnConfig,
     /// Starting per-call input-element cap, scaled to this device's VRAM at load.
     batch_elems: usize,
+    /// CUDA ordinal the session is pinned to.
+    device: i32,
 }
 
 impl AdapterCnnGpu {
@@ -137,6 +139,7 @@ impl AdapterCnnGpu {
             session: Mutex::new(session),
             config,
             batch_elems: resolve_batch_elems(device),
+            device,
         })
     }
 
@@ -221,7 +224,14 @@ impl AdapterCnnGpu {
                 .collect();
             while let Some((lo, hi)) = ranges.pop() {
                 let sub = &group[lo..hi];
-                match self.run_one(prepped, sub, len) {
+                let mut result = self.run_one(prepped, sub, len);
+                // What the arena holds but is not using comes back first: an
+                // OOM late in a long run is usually that, not this batch.
+                if result.as_ref().is_err_and(is_out_of_memory) {
+                    self.release_arena(len);
+                    result = self.run_one(prepped, sub, len);
+                }
+                match result {
                     // OOM on a splittable range: halve and retry. Splitting is
                     // bit-identical — same length, no padding, batch axis is
                     // independent.
@@ -234,6 +244,21 @@ impl AdapterCnnGpu {
                     result => scatter_group(out, sub, result),
                 }
             }
+        }
+    }
+
+    /// Hand this session's unused arena memory back to the device, by way of a
+    /// one-read run; see [`crate::ort_ep::release_arena_options`]. Best effort.
+    fn release_arena(&self, len: usize) {
+        let released = (|| {
+            let opts = crate::ort_ep::release_arena_options(self.device)?;
+            let input = Tensor::from_array(([1usize, 1, len], vec![0f32; len]))?;
+            lock_session(&self.session)
+                .run_with_options(ort::inputs![input], &opts)
+                .map(|_| ())
+        })();
+        if let Err(e) = released {
+            tracing::debug!(error = %e, "could not release the boundary CNN's arena");
         }
     }
 
@@ -318,8 +343,7 @@ impl AdapterCnnGpu {
 /// Heuristic: does this onnxruntime error look like a GPU allocation failure?
 /// (CUDA EP surfaces OOM as a failed `Conv`/alloc with a BFCArena message.)
 fn is_out_of_memory(e: &AdapterCnnError) -> bool {
-    matches!(e, AdapterCnnError::Run(m)
-        if m.contains("Failed to allocate") || m.contains("out of memory") || m.contains("CUDA_ERROR_OUT_OF_MEMORY"))
+    matches!(e, AdapterCnnError::Run(m) if crate::crf::lattice_gpu::is_oom(m))
 }
 
 #[cfg(test)]
