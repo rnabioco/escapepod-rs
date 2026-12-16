@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ort::environment::Environment;
 use ort::ep::{ArenaExtendStrategy, CUDA, ExecutionProviderDispatch};
-use ort::session::Session;
+use ort::session::{RunOptions, Session};
 
 /// The process-wide onnxruntime environment. rc.14 made it an explicit value
 /// that every `Session::builder` borrows, and `build()` refuses a second one,
@@ -161,6 +161,23 @@ pub(crate) fn cuda_providers_on(device_id: i32) -> [ExecutionProviderDispatch; 1
     } else {
         cuda
     }]
+}
+
+/// Run options that make a session hand its arena's unused memory back to the
+/// device once the run finishes.
+///
+/// An arena otherwise only grows: a stream of slightly different batch sizes
+/// leaves it holding blocks no later request fits, which is how a 12 GB card
+/// filled up minutes into a run whose first batches all fitted (#557). Asked
+/// for only after an out-of-memory error, because the next run has to allocate
+/// everything again.
+pub(crate) fn release_arena_options(device: i32) -> Result<RunOptions, ort::Error> {
+    let mut opts = RunOptions::new()?;
+    opts.set(
+        "memory.enable_memory_arena_shrinkage",
+        format!("gpu:{device}"),
+    )?;
+    Ok(opts)
 }
 
 /// Build and commit a CUDA-backed session from the ONNX file at `path`,

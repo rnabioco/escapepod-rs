@@ -244,6 +244,42 @@ fn resolve_batch_rows(workers_on_device: usize, limits: RowLimits) -> usize {
     )
 }
 
+/// Run `rows` as one batch, recovering from device out-of-memory.
+///
+/// The first answer to an OOM is `release`: give back what the session's arena
+/// holds but is not using, and try the *same* batch again. Late in a long run
+/// that is what an OOM usually is. The batch size has worked hundreds of times;
+/// what changed is how much the arena has accumulated. Halving frees none of it,
+/// so halving alone walked a 12 GB card from 270 rows to 16 (#557).
+///
+/// Only a batch that still fails after that is too big. It is halved, and
+/// `lower` is told the smaller size so the next batch starts there. The batch
+/// axis is independent, so a split batch gives the same sequences as a whole one.
+///
+/// `Run` is an encode OOM and `Decode` a device-decode OOM; the decode cannot
+/// split a time-major batch itself, so both are handled here.
+fn recover_oom<R, T, F: Fn(&[R]) -> Result<Vec<T>, CrfError>>(
+    rows: &[R],
+    run: &F,
+    release: &dyn Fn(),
+    lower: &dyn Fn(usize),
+) -> Result<Vec<T>, CrfError> {
+    let oom = |r: &Result<Vec<T>, CrfError>| matches!(r, Err(CrfError::Run(m) | CrfError::Decode(m)) if is_oom(m));
+    let mut out = run(rows);
+    if oom(&out) {
+        release();
+        out = run(rows);
+    }
+    if oom(&out) && rows.len() > 1 {
+        let half = rows.len().div_ceil(2);
+        lower(half);
+        let mut first = recover_oom(&rows[..half], run, release, lower)?;
+        first.extend(recover_oom(&rows[half..], run, release, lower)?);
+        return Ok(first);
+    }
+    out
+}
+
 /// Batched CTC-CRF basecaller backed by onnxruntime + CUDA.
 ///
 /// `ort::Session::run` takes `&mut self`, so the session sits behind a `Mutex`:
@@ -262,6 +298,8 @@ pub struct CrfEncoderGpu {
     /// What this device and its arena cap allow, fixed at load; `share_device_with`
     /// re-divides it once the worker count is known.
     limits: RowLimits,
+    /// Whether an OOM has already been reported; see [`Self::release_arena`].
+    arena_released: std::sync::atomic::AtomicBool,
     /// Batched lattice decode on the device. `None` falls back to the rayon CPU
     /// decode — correct either way, but the CPU decode is ~66% of this path's
     /// host cost, so which one is running is worth reporting rather than
@@ -426,6 +464,7 @@ impl CrfEncoderGpu {
                 limits,
             )),
             limits,
+            arena_released: std::sync::atomic::AtomicBool::new(false),
             lattice,
             ref_scan: Mutex::new(None),
             decode_fallback,
@@ -492,6 +531,64 @@ impl CrfEncoderGpu {
         }
     }
 
+    /// Run one batch, recovering from device out-of-memory; see
+    /// [`recover_oom`].
+    fn retrying_oom<T, F: Fn(&[&[f32]]) -> Result<Vec<T>, CrfError>>(
+        &self,
+        rows: &[&[f32]],
+        run: &F,
+    ) -> Result<Vec<T>, CrfError> {
+        recover_oom(rows, run, &|| self.release_arena(), &|half| {
+            self.lower_batch_rows(half)
+        })
+    }
+
+    /// Hand this session's unused arena memory back to the device, by way of a
+    /// one-read run: onnxruntime only shrinks an arena at the end of a run.
+    ///
+    /// Best effort. If even one read does not fit, the retry that follows says
+    /// so with a better error than this could.
+    fn release_arena(&self) {
+        // onnxruntime logs the failed allocation as an error, so say once that it
+        // was handled; after that it is routine.
+        if self
+            .arena_released
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::debug!("GPU encoder ran out of device memory; releasing unused memory");
+        } else {
+            tracing::warn!(
+                "GPU encoder ran out of device memory; releasing unused memory and retrying the \
+                 same batch (no reads are lost; further recoveries are logged at debug)"
+            );
+        }
+        let chunk = self.meta.signal.chunk;
+        let released = (|| {
+            let opts = crate::ort_ep::release_arena_options(self.device)?;
+            let input = Tensor::from_array(([1, 1, chunk], vec![0f32; chunk]))?;
+            let mut session = self
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            session
+                .run_with_options(ort::inputs![input], &opts)
+                .map(|_| ())
+        })();
+        if let Err(e) = released {
+            tracing::debug!(error = %e, "could not release the encoder's arena");
+        }
+    }
+
+    /// Take the decode's device memory for a full batch now. Best effort: a
+    /// decode that could not reserve allocates on first use, as it always did.
+    fn reserve_decode(&self) {
+        if let Some(lattice) = &self.lattice
+            && let Err(e) = lattice.reserve(self.batch_rows(), self.meta.t_len())
+        {
+            tracing::debug!(error = %e, "could not reserve device memory for the lattice decode");
+        }
+    }
+
     /// Rows this encoder sends to the device per call.
     pub fn batch_rows(&self) -> usize {
         self.batch_rows.load(std::sync::atomic::Ordering::Relaxed)
@@ -511,6 +608,7 @@ impl CrfEncoderGpu {
             resolve_batch_rows(workers, self.limits),
             std::sync::atomic::Ordering::Relaxed,
         );
+        self.reserve_decode();
     }
 
     /// Whether the encoder's scores are decoded in place in device memory,
@@ -625,16 +723,7 @@ impl CrfEncoderGpu {
     /// is the same length, nothing is padded, and the batch axis is
     /// independent, so a split batch and a whole one give identical scores.
     fn run_batch(&self, rows: &[&[f32]]) -> Result<Vec<Vec<f32>>, CrfError> {
-        match self.try_run_batch(rows) {
-            Err(CrfError::Run(msg)) if is_oom(&msg) && rows.len() > 1 => {
-                let half = rows.len().div_ceil(2);
-                self.lower_batch_rows(half);
-                let mut first = self.run_batch(&rows[..half])?;
-                first.extend(self.run_batch(&rows[half..])?);
-                Ok(first)
-            }
-            other => other,
-        }
+        self.retrying_oom(rows, &|r| self.try_run_batch(r))
     }
 
     fn try_run_batch(&self, rows: &[&[f32]]) -> Result<Vec<Vec<f32>>, CrfError> {
@@ -877,19 +966,7 @@ impl CrfEncoderGpu {
     /// does — the batch axis is independent, so a split batch decodes to the
     /// same sequences as a whole one.
     fn run_and_decode(&self, rows: &[&[f32]], backend: Backend) -> Result<Vec<String>, CrfError> {
-        match self.try_run_and_decode(rows, backend) {
-            // `Run` is an encode OOM, `Decode` a device-decode OOM — the GPU
-            // decode cannot split a time-major batch itself, so halving here is
-            // what handles it, and it shrinks the encode at the same time.
-            Err(CrfError::Run(msg) | CrfError::Decode(msg)) if is_oom(&msg) && rows.len() > 1 => {
-                let half = rows.len().div_ceil(2);
-                self.lower_batch_rows(half);
-                let mut first = self.run_and_decode(&rows[..half], backend)?;
-                first.extend(self.run_and_decode(&rows[half..], backend)?);
-                Ok(first)
-            }
-            other => other,
-        }
+        self.retrying_oom(rows, &|r| self.try_run_and_decode(r, backend))
     }
 
     /// Build the constrained lattices for a reference panel — see
@@ -948,16 +1025,9 @@ impl CrfEncoderGpu {
         backend: Backend,
         chains: &RefChains,
     ) -> Result<Vec<ScoredDecode>, CrfError> {
-        match self.try_run_and_decode_with_refs(rows, backend, chains) {
-            Err(CrfError::Run(msg) | CrfError::Decode(msg)) if is_oom(&msg) && rows.len() > 1 => {
-                let half = rows.len().div_ceil(2);
-                self.lower_batch_rows(half);
-                let mut first = self.run_and_decode_with_refs(&rows[..half], backend, chains)?;
-                first.extend(self.run_and_decode_with_refs(&rows[half..], backend, chains)?);
-                Ok(first)
-            }
-            other => other,
-        }
+        self.retrying_oom(rows, &|r| {
+            self.try_run_and_decode_with_refs(r, backend, chains)
+        })
     }
 
     fn try_run_and_decode_with_refs(
@@ -1262,6 +1332,68 @@ mod tests {
         }
         // ...but never split so far that per-call overhead dominates.
         assert_eq!(resolve_batch_rows(1024), 64);
+    }
+
+    /// Drive [`recover_oom`] over `n` reads against a fake device that fits
+    /// `fits(released)` rows. Returns the output and every size it was lowered to.
+    fn drive(n: usize, fits: impl Fn(bool) -> usize) -> (Result<Vec<usize>, CrfError>, Vec<usize>) {
+        use std::cell::{Cell, RefCell};
+        let rows: Vec<usize> = (0..n).collect();
+        let released = Cell::new(false);
+        let lowered = RefCell::new(Vec::new());
+        let out = recover_oom(
+            &rows,
+            &|r| {
+                if r.len() > fits(released.get()) {
+                    return Err(CrfError::Decode("CUDA_ERROR_OUT_OF_MEMORY".into()));
+                }
+                Ok(r.to_vec())
+            },
+            &|| released.set(true),
+            &|half| lowered.borrow_mut().push(half),
+        );
+        (out, lowered.into_inner())
+    }
+
+    /// #557 on a real 12 GB card: the arena, not the batch, was what filled the
+    /// device. Releasing it must be enough, with the batch size left alone.
+    #[test]
+    fn an_oom_that_releasing_memory_fixes_does_not_shrink_the_batch() {
+        let (out, lowered) = drive(270, |released| if released { 512 } else { 0 });
+        assert_eq!(out.unwrap(), (0..270).collect::<Vec<_>>());
+        assert!(lowered.is_empty(), "{lowered:?}");
+    }
+
+    /// A batch that is really too big is still halved until it fits, in order
+    /// and with nothing dropped.
+    #[test]
+    fn a_batch_too_big_for_the_device_is_halved_in_order() {
+        let (out, lowered) = drive(270, |_| 100);
+        assert_eq!(out.unwrap(), (0..270).collect::<Vec<_>>());
+        assert_eq!(lowered.iter().min(), Some(&68));
+    }
+
+    /// One read that does not fit is an error, not an endless retry.
+    #[test]
+    fn a_single_read_that_does_not_fit_is_an_error() {
+        assert!(drive(1, |_| 0).0.is_err());
+    }
+
+    /// Only memory errors are retried.
+    #[test]
+    fn other_errors_are_returned_without_a_retry() {
+        let calls = std::cell::Cell::new(0);
+        let out: Result<Vec<u8>, _> = recover_oom(
+            &[0u8; 4],
+            &|_| {
+                calls.set(calls.get() + 1);
+                Err(CrfError::Run("invalid input shape".into()))
+            },
+            &|| panic!("released memory for an error that is not an OOM"),
+            &|_| panic!("lowered the batch for an error that is not an OOM"),
+        );
+        assert!(out.is_err());
+        assert_eq!(calls.get(), 1);
     }
 
     /// One read's scores for the ldx32 bundle: 300 timesteps x 1280.
