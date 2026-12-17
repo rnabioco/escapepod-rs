@@ -13,10 +13,10 @@
 //! bit-identical. `same_sequence_as_cpu` in the tests pins it against the scalar
 //! reference over synthetic lattices.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaModule, CudaStream, LaunchConfig, PushKernelArg,
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
 use cudarc::nvrtc::compile_ptx;
 
@@ -123,6 +123,32 @@ impl ScoreOrder {
 /// owning.
 pub use crate::cuda::visible_device_count;
 
+/// The decode's device buffers, kept between batches.
+///
+/// onnxruntime's arenas share this card and never give memory back, so a buffer
+/// allocated per batch competes with them on every batch. On a 12 GB card they
+/// eventually held everything, the decode could not get its own few hundred
+/// megabytes, and halving the batch did not help: the memory was not the
+/// batch's to free (#557). Holding the buffers means the decode cannot lose
+/// them once it has them.
+struct Workspace {
+    alpha: CudaSlice<f32>,
+    beta: CudaSlice<f32>,
+    path: CudaSlice<u8>,
+    score: CudaSlice<f32>,
+    ref_logp: CudaSlice<f32>,
+}
+
+impl Workspace {
+    fn fits(&self, lattice: usize, steps: usize, refs: usize) -> bool {
+        self.alpha.len() >= lattice && self.path.len() >= steps && self.ref_logp.len() >= refs
+    }
+}
+
+/// References per read the workspace is sized for before a panel is known. A
+/// wider panel grows it once.
+const RESERVE_REFS: usize = 128;
+
 /// A CUDA device with the lattice kernels loaded.
 ///
 /// Build once and reuse: NVRTC compilation and module load are amortised across
@@ -131,6 +157,8 @@ pub struct CrfLatticeGpu {
     stream: Arc<CudaStream>,
     module: Arc<CudaModule>,
     layout: CrfLayout,
+    /// Device buffers every decode reuses; see [`Workspace`].
+    workspace: Mutex<Option<Workspace>>,
     /// Held so the device's primary context outlives the stream and module.
     _ctx: Arc<CudaContext>,
 }
@@ -169,12 +197,54 @@ impl CrfLatticeGpu {
             stream,
             module,
             layout,
+            workspace: Mutex::new(None),
             _ctx: ctx,
         })
     }
 
     pub fn layout(&self) -> &CrfLayout {
         &self.layout
+    }
+
+    /// Take the device memory a `batch`-read decode needs now, before
+    /// onnxruntime's arenas have grown into it.
+    pub fn reserve(&self, batch: usize, t_len: usize) -> Result<(), CrfError> {
+        let mut slot = self.lock_workspace();
+        self.workspace_for(&mut slot, batch, t_len, RESERVE_REFS)
+            .map(|_| ())
+    }
+
+    fn lock_workspace(&self) -> MutexGuard<'_, Option<Workspace>> {
+        self.workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The workspace, grown if this batch needs more than it holds.
+    ///
+    /// Grown by replacement: the old buffers go first, so growing never needs
+    /// both sets at once.
+    fn workspace_for<'a>(
+        &self,
+        slot: &'a mut Option<Workspace>,
+        batch: usize,
+        t_len: usize,
+        n_refs: usize,
+    ) -> Result<&'a mut Workspace, CrfError> {
+        let lattice = batch * (t_len + 1) * self.layout.n_states;
+        let (steps, refs) = (batch * t_len, (batch * n_refs).max(1));
+        if slot.as_ref().is_some_and(|w| w.fits(lattice, steps, refs)) {
+            return Ok(slot.as_mut().expect("checked above"));
+        }
+        *slot = None;
+        let dev = |e: cudarc::driver::DriverError| CrfError::Decode(e.to_string());
+        Ok(slot.insert(Workspace {
+            alpha: self.stream.alloc_zeros(lattice).map_err(dev)?,
+            beta: self.stream.alloc_zeros(lattice).map_err(dev)?,
+            path: self.stream.alloc_zeros(steps).map_err(dev)?,
+            score: self.stream.alloc_zeros(steps).map_err(dev)?,
+            ref_logp: self.stream.alloc_zeros(refs).map_err(dev)?,
+        }))
     }
 
     fn func(&self, name: &'static str) -> Result<CudaFunction, CrfError> {
@@ -545,16 +615,38 @@ impl CrfLatticeGpu {
 
         let dev = |e: cudarc::driver::DriverError| CrfError::Decode(e.to_string());
 
-        let mut alpha = self.stream.alloc_zeros::<f32>(lattice).map_err(dev)?;
-        let mut beta = self.stream.alloc_zeros::<f32>(lattice).map_err(dev)?;
-        let mut path = self.stream.alloc_zeros::<u8>(batch * t_len).map_err(dev)?;
-        // Only the scoring path reports `mean_logpost`, so only it pays for the
-        // buffer; the kernel takes a null pointer otherwise.
+        let n_refs = scan.as_ref().map_or(0, |a| a.tables.n_refs);
+        let mut slot = self.lock_workspace();
+        let Workspace {
+            alpha,
+            beta,
+            path,
+            score,
+            ref_logp,
+        } = self.workspace_for(&mut slot, batch, t_len, n_refs)?;
+        // Reused, so cleared: each batch starts from the zeros a fresh
+        // allocation used to give it.
+        self.stream
+            .memset_zeros(&mut alpha.slice_mut(..lattice))
+            .map_err(dev)?;
+        self.stream
+            .memset_zeros(&mut beta.slice_mut(..lattice))
+            .map_err(dev)?;
+        self.stream
+            .memset_zeros(&mut path.slice_mut(..batch * t_len))
+            .map_err(dev)?;
+        // Only the scoring path reports `mean_logpost`; the kernel takes a null
+        // pointer otherwise.
         let null_dev: u64 = 0;
-        let mut score_buf = match &scan {
-            Some(_) => Some(self.stream.alloc_zeros::<f32>(batch * t_len).map_err(dev)?),
-            None => None,
-        };
+        let scoring = scan.is_some();
+        if scoring {
+            self.stream
+                .memset_zeros(&mut score.slice_mut(..batch * t_len))
+                .map_err(dev)?;
+            self.stream
+                .memset_zeros(&mut ref_logp.slice_mut(..batch * n_refs))
+                .map_err(dev)?;
+        }
 
         let (t_i, ns_i, ne_i, nb_i, g_i) = (
             t_len as i32,
@@ -581,8 +673,8 @@ impl CrfLatticeGpu {
         // ---- Pass 1: posteriors under the log semiring ----
         self.sweep(
             &scores,
-            &mut alpha,
-            &mut beta,
+            alpha,
+            beta,
             &sweep_cfg,
             t_i,
             ns_i,
@@ -602,7 +694,8 @@ impl CrfLatticeGpu {
             self.ref_scan(
                 &scores,
                 args.tables,
-                &alpha,
+                alpha,
+                ref_logp,
                 batch,
                 t_len,
                 sb_i,
@@ -616,8 +709,8 @@ impl CrfLatticeGpu {
             let f = self.func(k::POSTERIOR_KERNEL_NAME)?;
             let mut b = self.stream.launch_builder(&f);
             push_scores(&mut b, &scores);
-            b.arg(&alpha)
-                .arg(&beta)
+            b.arg(&*alpha)
+                .arg(&*beta)
                 .arg(&t_i)
                 .arg(&ns_i)
                 .arg(&ne_i)
@@ -632,8 +725,8 @@ impl CrfLatticeGpu {
         // ---- Pass 2: Viterbi over the log-posteriors ----
         self.sweep(
             &scores,
-            &mut alpha,
-            &mut beta,
+            alpha,
+            beta,
             &sweep_cfg,
             t_i,
             ns_i,
@@ -648,11 +741,12 @@ impl CrfLatticeGpu {
             let f = self.func(k::VITERBI_KERNEL_NAME)?;
             let mut b = self.stream.launch_builder(&f);
             push_scores(&mut b, &scores);
-            b.arg(&alpha).arg(&beta).arg(&mut path);
-            match &mut score_buf {
-                Some(buf) => b.arg(buf),
-                None => b.arg(&null_dev),
-            };
+            b.arg(&*alpha).arg(&*beta).arg(&mut *path);
+            if scoring {
+                b.arg(&mut *score);
+            } else {
+                b.arg(&null_dev);
+            }
             b.arg(&t_i)
                 .arg(&ns_i)
                 .arg(&ne_i)
@@ -664,13 +758,19 @@ impl CrfLatticeGpu {
         }
 
         self.stream.synchronize().map_err(dev)?;
-        let host_path = self.stream.clone_dtoh(&path).map_err(dev)?;
+        let host_path = self
+            .stream
+            .clone_dtoh(&path.slice(..batch * t_len))
+            .map_err(dev)?;
 
         // `path_score` per read: the max over timesteps, matching
         // `CrfScratch::path_score`. `batch * t_len` floats is 614 KB at batch
         // 512 — a thousandth of the score tensor this path exists not to copy.
-        if let (Some(buf), Some(out)) = (&score_buf, &mut scan) {
-            let raw = self.stream.clone_dtoh(buf).map_err(dev)?;
+        if let Some(out) = &mut scan {
+            let raw = self
+                .stream
+                .clone_dtoh(&score.slice(..batch * t_len))
+                .map_err(dev)?;
             out.mean_logpost.clear();
             out.mean_logpost.extend(raw.chunks(t_len).map(|c| {
                 let best = c.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -705,7 +805,8 @@ impl CrfLatticeGpu {
         &self,
         scores: &Scores<'_>,
         tables: &RefScanDev,
-        alpha: &cudarc::driver::CudaSlice<f32>,
+        alpha: &CudaSlice<f32>,
+        logp: &mut CudaSlice<f32>,
         batch: usize,
         t_len: usize,
         sb: i32,
@@ -715,11 +816,6 @@ impl CrfLatticeGpu {
         let dev = |e: cudarc::driver::DriverError| CrfError::Decode(e.to_string());
         let n_states = self.layout.n_states;
         let n_refs = tables.n_refs;
-
-        let mut logp = self
-            .stream
-            .alloc_zeros::<f32>(batch * n_refs)
-            .map_err(dev)?;
 
         // One block per read, both alpha buffers on chip. A grid-stride loop
         // over cells means the block width does not have to reach `n_cells`.
@@ -747,7 +843,7 @@ impl CrfLatticeGpu {
                 .arg(&tables.move_src)
                 .arg(&tables.move_score)
                 .arg(&tables.finals)
-                .arg(&mut logp)
+                .arg(&mut *logp)
                 .arg(&t_i)
                 .arg(&nsc_i)
                 .arg(&nsg_i)
@@ -761,7 +857,10 @@ impl CrfLatticeGpu {
 
         // Only the normalised scores come back: batch * n_refs floats.
         self.stream.synchronize().map_err(dev)?;
-        *out = self.stream.clone_dtoh(&logp).map_err(dev)?;
+        *out = self
+            .stream
+            .clone_dtoh(&logp.slice(..batch * n_refs))
+            .map_err(dev)?;
         Ok(())
     }
 
@@ -830,7 +929,7 @@ fn push_scores<'b>(args: &mut cudarc::driver::LaunchArgs<'b>, scores: &'b Scores
 /// and a prose "out of memory" are one pattern rather than two — matching the
 /// driver form on the nose is easy to get wrong, and getting it wrong turns a
 /// batch that only needed halving into a dead run.
-pub(super) fn is_oom(msg: &str) -> bool {
+pub(crate) fn is_oom(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase().replace('_', " ");
     m.contains("out of memory")
         || m.contains("outofmemory")

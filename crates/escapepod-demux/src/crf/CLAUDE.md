@@ -10,7 +10,7 @@ Port of bonito's `CTC_CRF` (koi `ctc.{fwd,bwd}_scores_cu_sparse`). Encoder (nati
 - `refchain.rs` — `RefChains::build`/`forward`: `log P(ref | signal)`. Always compiled.
 - `encoder.rs` — `CrfMetadata` (sidecar, window rules), `CrfEncoder`; entry `basecall_prepped*`.
 - `encoder_native.rs` — `Recognized::from_proto` recognizer + `encode_*` over `escapepod_signal::lstm::run_batch` (one call per layer per group).
-- `encoder_gpu.rs` — `CrfEncoderGpu`: ort CUDA, zero-copy, halve-on-OOM; entry `basecall_batch*`.
+- `encoder_gpu.rs` — `CrfEncoderGpu`: ort CUDA, zero-copy, `recover_oom` (release the arena, retry, then halve); entry `basecall_batch*`.
 - `lattice_gpu.rs` + `_kernel.rs` — batched CUDA decode + ref scan, NVRTC at load; entry `decode_*time_major`.
 - `barcode.rs` — `BarcodeRefs::match_sequence` (Myers bit-vector Levenshtein, DP fallback).
 
@@ -25,6 +25,8 @@ Port of bonito's `CTC_CRF` (koi `ctc.{fwd,bwd}_scores_cu_sparse`). Encoder (nati
 - Four evidence-backed locality decisions — SiLU output has two consumers; name equality before "producer is a Slice"; output side from `reverse_in`; trace filters Reshape consumers. Don't "simplify". `native_matches_tract_on_random_weights`.
 - CPU transposes to `[edge][dest]`; GPU reads native `[dest][edge]`. `every_backend_transposes_identically`.
 - CPU decode is the reference and only always-compiled path; GPU decode falls back to it.
+- On OOM, release the arena before halving. Arenas never return memory on their own, so halving alone ratcheted a 12 GB card from 270 rows to 16 (#557). `an_oom_that_releasing_memory_fixes_does_not_shrink_the_batch`.
+- The lattice decode keeps its device buffers (`Workspace`), reserved in `share_device_with`. Allocated per batch, they lose to the arenas. `reused_buffers_do_not_leak_between_batches`.
 - `blank_score` comes from the graph's `Pad`; the sidecar value is a cross-check. `blank_pad_matches_layout`.
 - `refchain::logaddexp/logsumexp` skip the max's `exp`; `Semiring::reduce` doesn't (feeds SIMD). Intentional.
 
@@ -53,7 +55,7 @@ Encoder changes are held to `benchmarks/benchmark_demux_crf.sh` + `evaluate_demu
 ## Known debt
 - `encoder_native.rs:197–298` — `encode_into` is `encode_batch_into` at n=1; bit-identity already pinned.
 - `encoder_native.rs:1190–1201` + `encoder.rs:791–800` — `self_check` builds a tract plan `load` rebuilds.
-- `encoder_gpu.rs` — halve-on-OOM ×4 (521/782/856 + `lattice_gpu.rs:247`), row flatten ×2 (551/672), dims check ×2 (577/742), `basecall_batch*` loop ×2.
+- `encoder_gpu.rs` — row flatten ×2 (551/672), dims check ×2 (577/742), `basecall_batch*` loop ×2.
 - No production caller: `CrfEncoder::basecall`, `CrfMetadata::prep`/`refusal`, non-bundle `load*`, `CrfLatticeGpu::decode_batch`/`ScoreOrder::BatchMajor`, `CrfEncoderGpu::encode_batch`/`split_time_major` (probe + example only).
 - Env flags spelled four ways (`var_os`, `== "0"`, `!= "0"`, parse).
 

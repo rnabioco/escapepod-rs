@@ -164,6 +164,35 @@ fn gpu_batching_does_not_change_any_read() {
     );
 }
 
+/// The decode keeps its device buffers between batches (#557). A short batch
+/// after a long one must not see what the long one left there, and reserving
+/// up front must change nothing.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn reused_buffers_do_not_leak_between_batches() {
+    let fixture = golden();
+    let layout = golden_layout(&fixture);
+    let (Some(reused), Some(fresh)) = (try_context(layout), try_context(layout)) else {
+        return;
+    };
+    let alphabet = golden_alphabet(&fixture);
+    let f = &fixture["formula"];
+    let t_len = f["T"].as_u64().unwrap() as usize;
+    let reads =
+        |ids: std::ops::Range<usize>| -> Vec<f32> { ids.flat_map(|n| synthesize(f, n)).collect() };
+
+    reused.reserve(8, t_len).unwrap();
+    // Past the reservation, then back under it.
+    reused
+        .decode_batch(&reads(0..12), t_len, &alphabet)
+        .unwrap();
+    let small = reads(12..15);
+    assert_eq!(
+        reused.decode_batch(&small, t_len, &alphabet).unwrap(),
+        fresh.decode_batch(&small, t_len, &alphabet).unwrap(),
+    );
+}
+
 /// onnxruntime emits `[t_len][batch][n_score]`. Decoding that directly is the
 /// whole point of the stride addressing — it removes a 1.5 MB-per-read host
 /// de-interleave — so it must give bit-for-bit the same sequences as feeding
