@@ -77,7 +77,7 @@ ureq = { workspace = true, optional = true }
 # rides on flate2, which is already in the graph.
 zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 uuid = { workspace = true, optional = true }
-walkdir = { version = "2", optional = true }
+walkdir = { version = "3", optional = true }
 
 [features]
 # The `cli` feature ships the `escpod` CLI out of the box, with mimalloc as
