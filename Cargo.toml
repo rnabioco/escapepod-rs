@@ -32,7 +32,7 @@ escapepod-pod5 = { path = "crates/escapepod-pod5", version = "0.37.0" }
 escapepod-signal = { path = "crates/escapepod-signal", version = "0.37.0" }
 escapepod-slow5 = { path = "crates/escapepod-slow5", version = "0.37.0" }
 # Serialization
-flatbuffers = "25"
+flatbuffers = "26"
 indicatif = "0.18"
 # I/O
 memmap2 = "0.9"
