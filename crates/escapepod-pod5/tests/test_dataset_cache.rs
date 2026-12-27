@@ -16,16 +16,17 @@
 
 mod common;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use escapepod_pod5::{
-    Dataset, DatasetCache, Reader, cached_dataset, cached_reader, global_dataset_cache,
+    Dataset, DatasetCache, Reader, Uuid, Writer, WriterOptions, cached_dataset, cached_reader,
+    global_dataset_cache,
 };
 use tempfile::TempDir;
 
-use common::{WrittenFile, write_fixture};
+use common::{WrittenFile, make_read, make_run_info, write_fixture};
 
 const N_READS: usize = 12;
 const SAMPLES_PER_READ: usize = 400;
@@ -144,6 +145,78 @@ fn reads_by_ids_and_bulk_decode_match_a_direct_reader_read() {
         *decoded_signal, expected_signal,
         "Dataset::decode_bulk must return byte-identical signal to a direct Reader read"
     );
+}
+
+/// Two files from two runs, each its file's only run, so `run_info_index` is 0
+/// everywhere and only the owning file tells the runs apart.
+#[test]
+fn locate_agrees_with_reads_by_ids_and_returns_storage_order() {
+    let tmp = TempDir::new().unwrap();
+    let (_, a) = fixture(&tmp, "a.pod5", "acq_a", N_READS);
+    let (_, b) = fixture(&tmp, "b.pod5", "acq_b", N_READS);
+    let dataset = Dataset::open(tmp.path()).unwrap();
+
+    // Every second read of both files, plus one neither holds.
+    let stored: Vec<_> = a.read_ids.iter().chain(&b.read_ids).step_by(2).collect();
+    let mut wanted: HashSet<_> = stored.iter().map(|id| **id).collect();
+    wanted.insert(Uuid::from_u128(1));
+
+    let located = dataset.locate(&wanted).unwrap();
+    assert_eq!(
+        located.iter().map(|l| &l.read.read_id).collect::<Vec<_>>(),
+        stored,
+        "located reads must come back in the order the files store them"
+    );
+    assert!(located.iter().map(|l| l.storage_key()).is_sorted());
+
+    let full: HashMap<_, _> = dataset
+        .reads_by_ids(&wanted)
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.read_id, r))
+        .collect();
+    for l in &located {
+        let read = &full[&l.read.read_id];
+        assert_eq!(l.read.signal_rows, read.signal_rows);
+        assert_eq!(l.read.calibration_offset, read.calibration_offset);
+        assert_eq!(l.read.calibration_scale, read.calibration_scale);
+        assert_eq!(l.read.run_info_index, read.run_info_index);
+
+        let owner = dataset.reader_at(l.file_index).unwrap();
+        let run = owner.get_run_info(l.read.run_info_index as usize).unwrap();
+        let expected = if a.read_ids.contains(&l.read.read_id) {
+            "acq_a"
+        } else {
+            "acq_b"
+        };
+        assert_eq!(run.acquisition_id, expected);
+    }
+
+    assert!(dataset.locate(&HashSet::new()).unwrap().is_empty());
+}
+
+/// A file holding two runs: the index has to come from the row, not default.
+#[test]
+fn locate_reads_the_run_info_index_of_each_row() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("two_runs.pod5");
+    let mut writer = Writer::create(&path, WriterOptions::default()).unwrap();
+    let runs = ["acq_a", "acq_b"].map(|acq| writer.add_run_info(make_run_info(acq)).unwrap());
+    let mut expected = HashMap::new();
+    for i in 0..6 {
+        let read = make_read(runs[i % 2], i as u32 + 1, 100);
+        expected.insert(read.read_id, runs[i % 2]);
+        writer.add_read(read, &[0; 100]).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let dataset = Dataset::open(&path).unwrap();
+    let located = dataset.locate(&expected.keys().copied().collect()).unwrap();
+    let got: HashMap<_, _> = located
+        .iter()
+        .map(|l| (l.read.read_id, l.read.run_info_index))
+        .collect();
+    assert_eq!(got, expected);
 }
 
 #[test]

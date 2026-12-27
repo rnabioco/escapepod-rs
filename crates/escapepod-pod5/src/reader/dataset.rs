@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::cache::cache_key;
 use super::cached_reader;
-use super::file_reader::{Reader, autoindex_max};
+use super::file_reader::{Reader, SignalCalibration, autoindex_max};
 use crate::arrow_helpers::ReadsBatchView;
 use crate::error::{Error, Result};
 use crate::types::{ReadData, RunInfoData, Uuid};
@@ -239,6 +239,50 @@ impl Dataset {
         Ok(out)
     }
 
+    /// Where each read in `ids` is stored: its owning file and everything a
+    /// signal fetch needs, in ascending [`LocatedRead::storage_key`] order.
+    ///
+    /// The dataset-level [`Reader::find_signal_rows_with_calibration_by_ids`],
+    /// asked of every file in parallel. Each file answers from its own read
+    /// index, so this never builds the dataset-wide id map that
+    /// [`Self::owning_reader`] and [`Self::decode_bulk`] do. Ids absent from
+    /// every file are simply not in the result.
+    ///
+    /// Fetching signal in the returned order is one forward sweep of each
+    /// file. In any other order — a BAM's, say — it is a seek per read.
+    ///
+    /// ```no_run
+    /// use std::collections::HashSet;
+    /// use escapepod_pod5::{Dataset, Uuid};
+    ///
+    /// # let ids: HashSet<Uuid> = HashSet::new();
+    /// let dataset = Dataset::open("run_dir/")?;
+    /// for located in dataset.locate(&ids)? {
+    ///     let reader = dataset.reader_at(located.file_index).unwrap();
+    ///     let run = reader.get_run_info(located.read.run_info_index as usize);
+    ///     let signal = reader.get_signal(&located.read.signal_rows)?;
+    /// }
+    /// # Ok::<(), escapepod_pod5::Error>(())
+    /// ```
+    pub fn locate(&self, ids: &HashSet<Uuid>) -> Result<Vec<LocatedRead>> {
+        let per_file: Vec<Result<Vec<SignalCalibration>>> = self
+            .files
+            .par_iter()
+            .map(|(_, reader)| reader.find_signal_rows_with_calibration_by_ids(ids))
+            .collect();
+
+        let mut out = Vec::with_capacity(ids.len());
+        for (file_index, reads) in per_file.into_iter().enumerate() {
+            out.extend(
+                reads?
+                    .into_iter()
+                    .map(|read| LocatedRead { file_index, read }),
+            );
+        }
+        out.sort_by_key(LocatedRead::storage_key);
+        Ok(out)
+    }
+
     /// Walk the dataset's reads-table batches in ascending file order — files
     /// as in [`Self::paths`], batches in table order within each — optionally
     /// keeping only the reads whose id is in `ids`.
@@ -391,6 +435,27 @@ impl Dataset {
             }
         }
         Ok(map)
+    }
+}
+
+/// One read's place in a [`Dataset`], as returned by [`Dataset::locate`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct LocatedRead {
+    /// Index of the owning file in [`Dataset::paths`].
+    pub file_index: usize,
+    /// The read's signal rows, calibration and run-info index in that file.
+    pub read: SignalCalibration,
+}
+
+impl LocatedRead {
+    /// `(file, first signal row)`: ascending order is the order the signal is
+    /// laid out in. A read with no signal rows sorts first within its file.
+    pub fn storage_key(&self) -> (usize, u64) {
+        (
+            self.file_index,
+            self.read.signal_rows.first().copied().unwrap_or(0),
+        )
     }
 }
 

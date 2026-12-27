@@ -235,7 +235,7 @@ impl Pod5Index {
     /// every reads batch and discarding the rows nobody asked for. A charging
     /// run selects its reads from a BAM, so `wanted` is typically a small
     /// fraction of a production POD5 (20 k of 12.1 M in escapepod-rs#334), and
-    /// the lookup is projected to the four columns a signal fetch needs
+    /// the lookup is projected to the five columns a signal fetch needs
     /// against the 22 a full row carries.
     ///
     /// Nothing about *which* reads are indexed changes: an id `wanted` names
