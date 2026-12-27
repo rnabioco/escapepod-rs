@@ -85,6 +85,12 @@
 //! load rather than loading with its new rule quietly ignored. Refusing to
 //! answer is the recoverable half of that trade.
 //!
+//! `waveform_model.preprocessing.prepare_config` is the training corpus's own
+//! record rather than part of this schema, so its unknown keys cannot be denied
+//! wholesale. The two known to change the window (`signal_context_bases`,
+//! `mask_seq_side`) are looked for by name and refused
+//! (rnabioco/escapepod-rs#569).
+//!
 //! Two rules are named, refused, and worth calling out because the runtime
 //! could so nearly run them: a non-empty `refinement.opts` (a banded DP that
 //! re-fits the mapping before the features are taken) and a transforming
@@ -773,14 +779,39 @@ struct WaveformPreprocessing {
     /// `legacy`.
     #[serde(default)]
     refine_revision: Option<String>,
-    /// The corpus's `prepare_config.json`, carried verbatim. Provenance: every
-    /// value this runtime acts on is restated as a field above, and reading it
-    /// from here as well would be a second parse of the same rule.
+    /// The corpus's `prepare_config.json`, carried verbatim. Every value this
+    /// runtime *acts on* is restated as a field above, and taking one from here
+    /// as well would be a second parse of the same rule.
+    ///
+    /// It is read for one thing only: the rules in
+    /// [`UNSUPPORTED_PREPARE_KEYS`], which have no field above because this
+    /// runtime does not implement them. `deny_unknown_fields` cannot catch
+    /// those here, since this block is the corpus builder's own schema and not
+    /// this one (#569).
     #[serde(default)]
-    prepare_config: Doc,
+    prepare_config: Option<serde_json::Value>,
     #[serde(default)]
     source: Doc,
 }
+
+/// Keys of a carried `prepare_config` that change what the model reads in a way
+/// this runtime cannot reproduce, with what it does instead. Any value but
+/// `null` (leech's "not used") is refused.
+///
+/// Neither changes a tensor's shape, so without this the bundle loads and
+/// scores every read on inputs the model was not trained on (#569).
+const UNSUPPORTED_PREPARE_KEYS: [(&str, &str); 2] = [
+    (
+        "signal_context_bases",
+        "the signal window was cut a fixed number of bases either side of the anchor, \
+         and this runtime cuts a fixed number of samples (`signal_context`)",
+    ),
+    (
+        "mask_seq_side",
+        "the sequence was blanked on one side of the anchor, and this runtime feeds it \
+         unmasked",
+    ),
+];
 
 /// The rows of each tensor, by name, in the model's order.
 ///
@@ -1676,6 +1707,18 @@ fn waveform_spec(
              cuts its window inside the aligned span only, so it would read a different \
              stretch of samples for every read whose anchor sits near a clip"
         );
+    }
+
+    if let Some(prepare) = &p.prepare_config {
+        for (key, why) in UNSUPPORTED_PREPARE_KEYS {
+            if let Some(value) = prepare.get(key).filter(|v| !v.is_null()) {
+                bail!(
+                    "waveform_model.preprocessing.prepare_config has {key} = {value}: {why}. \
+                     The tensors would have the right shape and the wrong contents, so the \
+                     bundle is refused rather than scored"
+                );
+            }
+        }
     }
 
     let spec = WaveformSpec {
@@ -2957,6 +3000,46 @@ mod tests {
             .unwrap_err()
             .to_string();
             assert!(err.contains("recover_softclip_signal"), "{err}");
+        }
+
+        /// leech records these two only in its `prepare_config`, which the
+        /// builder carries verbatim, so that is where they have to be looked
+        /// for (#569). Neither moves a tensor's shape: the bundle loads, every
+        /// read scores, and the model reads fixed-sample windows or an unmasked
+        /// sequence it never saw in training.
+        #[test]
+        fn a_carried_geometry_this_runtime_cannot_reproduce_is_refused() {
+            for (key, value) in [
+                ("signal_context_bases", serde_json::json!([2, 10])),
+                ("mask_seq_side", serde_json::json!("left")),
+            ] {
+                let err = spec_of(&block(|v| {
+                    v["preprocessing"]["prepare_config"] =
+                        serde_json::json!({"signal_norm": "median_mad", key: value});
+                }))
+                .expect_err(key)
+                .to_string();
+                assert!(err.contains(key), "{key}: {err}");
+                assert!(err.contains(&value.to_string()), "{key}: {err}");
+            }
+        }
+
+        /// `null` is what leech writes when the option was not used, and every
+        /// corpus prepared before the option existed has no key at all.
+        #[test]
+        fn a_carried_prepare_config_without_that_geometry_loads() {
+            for prep in [
+                serde_json::json!({"signal_context_bases": null, "mask_seq_side": null}),
+                serde_json::json!({"signal_norm": "median_mad", "motif": "CCAGGC"}),
+                serde_json::json!({}),
+                serde_json::Value::Null,
+                serde_json::json!("prepare_config.json"),
+            ] {
+                let got = spec_of(&block(|v| {
+                    v["preprocessing"]["prepare_config"] = prep.clone();
+                }));
+                assert!(got.is_ok(), "{prep}: {:?}", got.err());
+            }
         }
 
         /// The per-base sequence has two plausible sources and the bundle now

@@ -13,6 +13,10 @@
 - **`escapepod_signal::VERSION`** (#573), the crate's own version, so a consumer that links it statically (leech's `leech_core`) can record what it was built against instead of the version of the installed `escapepod` Python package.
 - **`cargo binstall` metadata for `escapepod-cli`.** `[package.metadata.binstall]` points at the Release's `escpod-v<version>-<target>.tar.gz` tarballs (binary at the archive root), so binstall downloads the prebuilt musl/macOS binary instead of compiling. The glibc GPU tarball is never picked by default. Takes effect for `cargo binstall --git https://github.com/rnabioco/escapepod-rs escapepod-cli`; by name (`cargo binstall escapepod-cli`) it needs the crate on crates.io, which none of the workspace crates are yet.
 
+### Changed
+
+- **`escpod classify` refuses a windowed bundle whose corpus used geometry it cannot reproduce** (#569). A carried `waveform_model.preprocessing.prepare_config` with a non-null `signal_context_bases` (base-defined signal window) or `mask_seq_side` (sequence blanked on one side of the anchor) is now an error at load naming the key. Such a bundle used to load and score every read on fixed-sample windows and an unmasked sequence, with every tensor the right shape. Bundles where the keys are null or absent load as before.
+
 ## 0.37.0 (2026-12-13)
 
 ### Added
