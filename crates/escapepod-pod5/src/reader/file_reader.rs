@@ -26,15 +26,20 @@ use super::signal_extractor::SignalExtractor;
 /// Signal-row + calibration data for a single read, returned by
 /// [`Reader::find_signal_rows_with_calibration_by_ids`].
 ///
-/// Everything a caller needs to fetch and calibrate one read's signal, and
-/// nothing else: the four columns are the whole projection that lookup
-/// decodes, against the 22 a full `ReadData` would.
+/// Everything a caller needs to fetch, calibrate and attribute one read's
+/// signal, and nothing else: the five columns are the whole projection that
+/// lookup decodes, against the 22 a full `ReadData` would.
 #[derive(Debug, Clone)]
 pub struct SignalCalibration {
     pub read_id: Uuid,
     pub signal_rows: Vec<u64>,
     pub calibration_offset: f32,
     pub calibration_scale: f32,
+    /// Position in the owning file's [`Reader::run_infos`], as
+    /// [`ReadData::run_info_index`] is. It does not index
+    /// [`Dataset::run_infos`](crate::Dataset::run_infos), which is
+    /// deduplicated across files.
+    pub run_info_index: u32,
 }
 
 impl SignalCalibration {
@@ -1749,10 +1754,10 @@ impl Reader {
     ///
     /// Same strategy as [`Self::find_signal_rows_by_ids`], and the same
     /// reasoning as [`Self::reads_by_ids`] for why it indexes rather than
-    /// scans — but projected to the four columns a signal fetch actually
+    /// scans — but projected to the five columns a signal fetch actually
     /// needs, so it is the lookup a classifier wants: it never materialises
-    /// the read strings, the run-info dictionary or the twelve per-read
-    /// scalars that a `ReadData` carries.
+    /// the read strings or the twelve per-read scalars that a `ReadData`
+    /// carries.
     pub fn find_signal_rows_with_calibration_by_ids(
         &self,
         target_ids: &HashSet<Uuid>,
@@ -1908,7 +1913,7 @@ impl Reader {
         target_ids: &HashSet<Uuid>,
     ) -> Result<Vec<SignalCalibration>> {
         use arrow::array::AsArray;
-        use arrow::datatypes::{Float32Type, UInt64Type};
+        use arrow::datatypes::{Float32Type, Int16Type, UInt64Type};
 
         let index = self.read_index()?;
 
@@ -1920,6 +1925,11 @@ impl Reader {
                     .or_default()
                     .push((*uuid, row_idx));
             }
+        }
+
+        // A dataset asks every file about every id, so most calls own nothing.
+        if batch_targets.is_empty() {
+            return Ok(Vec::new());
         }
 
         let embedded = self
@@ -1935,6 +1945,7 @@ impl Reader {
                 "signal",
                 "calibration_offset",
                 "calibration_scale",
+                "run_info",
             ],
         )?;
         let mut reader = self.create_arrow_reader_with_projection(embedded, Some(projection))?;
@@ -1970,6 +1981,15 @@ impl Reader {
                     field: "calibration_scale".to_string(),
                     message: "Expected Float32Array".to_string(),
                 })?;
+            let run_info_keys = batch
+                .column_by_name("run_info")
+                .ok_or_else(|| Error::MissingField("run_info".to_string()))?
+                .as_dictionary_opt::<Int16Type>()
+                .ok_or_else(|| Error::InvalidField {
+                    field: "run_info".to_string(),
+                    message: "Expected DictionaryArray<Int16>".to_string(),
+                })?
+                .keys();
             // read_id is already in the projection; without this the returned
             // signal and calibration would carry the *queried* UUID whatever
             // row they came from.
@@ -1989,6 +2009,7 @@ impl Reader {
                     signal_rows: u64_arr.values().to_vec(),
                     calibration_offset: cal_offset_col.value(row),
                     calibration_scale: cal_scale_col.value(row),
+                    run_info_index: run_info_keys.value(row) as u32,
                 });
             }
         }
