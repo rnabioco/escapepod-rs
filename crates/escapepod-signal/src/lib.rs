@@ -38,3 +38,11 @@ pub mod stats;
 // `pod5` and nowhere else: `escapepod_signal::pod5::Reader`, not
 // `escapepod_signal::Reader`.
 pub use escapepod_pod5 as pod5;
+
+/// This crate's version, as compiled in.
+///
+/// For a consumer that links the crate statically and has to record which
+/// `escapepod-signal` produced a result: the version of the separately
+/// installed `escapepod` Python package is a different fact, and the two can
+/// differ (rnabioco/escapepod-rs#573).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
