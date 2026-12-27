@@ -217,7 +217,9 @@ pub enum SkipReason {
     NoGeometry,
     /// Missing `mv`/`ns` tags (or empty sequence).
     NoTags,
-    /// Junction or CCA A did not align within slop.
+    /// Junction or CCA A did not align within slop. For the windowed variant:
+    /// the anchor base is outside the alignment, or a reverse-strand read has
+    /// no minus-strand motif to be anchored on.
     Unanchored,
     /// An anchored query position fell outside the move table.
     QueryOutOfRange,
@@ -814,6 +816,7 @@ mod tests {
     fn geom(left: Option<usize>, right: Option<usize>) -> RefGeometry {
         RefGeometry {
             motif_start: 97,
+            minus_motif: None,
             junction: 100,
             cca_a: 99,
             divergent: 117,

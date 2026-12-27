@@ -13,6 +13,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
+use escapepod_signal::orientation::reverse_complement;
+
 /// 5' adapter length of the construct (23 nt adapter + literal N). Only used
 /// to place the tRNA-body orientation anchor; matches the training corpus.
 const FIVEP_LEN: usize = 24;
@@ -29,6 +31,21 @@ pub struct RefGeometry {
     /// than a second scan with a different offset finding a different set of
     /// records.
     pub motif_start: usize,
+    /// The motif as the *minus* strand carries it: the half-open span, in
+    /// forward coordinates, of its reverse complement. The minus-strand motif's
+    /// first base is opposite `end - 1`.
+    ///
+    /// Searched for, not derived from `motif_start`, because the two strands
+    /// carry the motif in different places. A read in minus-strand order spells
+    /// `CG` starting opposite the plus strand's G, one base from the plus
+    /// strand's C, and a motif that is not its own reverse complement is
+    /// somewhere else altogether (rnabioco/escapepod-rs#570).
+    ///
+    /// Held to the plus strand's rule: the common arm must follow the motif (in
+    /// minus-strand order) and exactly one such motif may exist. `None`
+    /// otherwise, rather than an error, because only a bundle trained on both
+    /// strands reads this and most constructs have no minus-strand motif.
+    pub minus_motif: Option<(usize, usize)>,
     /// First 3'-adapter base (the G of CCA|GGC).
     pub junction: usize,
     /// Last tRNA base (the A of CCA); the amino acid attaches here.
@@ -125,6 +142,33 @@ pub fn arm_offset(motif: &str, common_arm: &str) -> usize {
     (0..=motif.len())
         .find(|&p| common_arm.len() >= motif.len() - p && common_arm.starts_with(&motif[p..]))
         .unwrap_or(motif.len())
+}
+
+/// The minus-strand counterpart of the search in
+/// [`junction_positions_with_anchors`]; see [`RefGeometry::minus_motif`].
+///
+/// Reverse-complements the two short strings rather than the record.
+fn minus_motif(
+    seq: &[u8],
+    motif: &str,
+    common_arm: &str,
+    arm_off: usize,
+) -> Option<(usize, usize)> {
+    let motif_rc = reverse_complement(motif.as_bytes());
+    let arm_rc = reverse_complement(common_arm.as_bytes());
+    if motif_rc.is_empty() {
+        return None;
+    }
+    let mut hits = seq
+        .windows(motif_rc.len())
+        .enumerate()
+        .filter(|&(_, w)| w == motif_rc)
+        .map(|(start, _)| (start, start + motif_rc.len()))
+        // The arm starts `arm_off` into the motif and runs away from it, which
+        // in forward coordinates is downwards from `end - arm_off`.
+        .filter(|&(_, end)| seq[..end - arm_off].ends_with(&arm_rc));
+    let only = hits.next()?;
+    hits.next().is_none().then_some(only)
 }
 
 /// Locate the CCA|adapter junction in every reference record.
@@ -224,6 +268,7 @@ pub fn junction_positions_with_anchors(
             }
         };
         let right = anchor_at(hi_off);
+        let minus_motif = minus_motif(seq.as_bytes(), motif, common_arm, arm_off);
         // Two bases either side, so a single-base difference between panels
         // still disqualifies the anchor.
         ref_ctx.push(right.and_then(|r| {
@@ -234,6 +279,7 @@ pub fn junction_positions_with_anchors(
             name,
             RefGeometry {
                 motif_start,
+                minus_motif,
                 junction: j,
                 cca_a: arm_start - 1,
                 divergent: arm_start + common_arm.len(),
@@ -355,6 +401,33 @@ mod tests {
         // construct, not of where a model happens to look.
         assert_eq!(at_arm.cca_a, at_cca.cca_a);
         assert_eq!(at_arm.divergent, at_cca.divergent);
+    }
+
+    /// The minus strand is searched for its own copy of the motif, under the
+    /// same arm and uniqueness rules as the plus strand (#570).
+    #[test]
+    fn the_minus_strand_motif_is_searched_for() {
+        let at = |seq: &str, motif: &str, arm: &str| {
+            let f = write_fasta(&format!(">r1\n{seq}\n"));
+            junction_positions(f.path(), motif, 0, arm).unwrap()["r1"].minus_motif
+        };
+        // A palindrome: the same two bases, read from the other end.
+        assert_eq!(at("TTAACGTTAA", "CG", ""), Some((4, 6)));
+        // Not a palindrome: somewhere else, or nowhere.
+        assert_eq!(at("AAGTGCCTGGTTATCCAGGCATAA", "CCAGGC", ""), Some((4, 10)));
+        assert_eq!(at("AAGTTATCCAGGCATAA", "CCAGGC", ""), None);
+        // Two copies cannot be told apart, overlapping ones included.
+        assert_eq!(at("GCCTGGAAGCCTGGTTCCAGGC", "CCAGGC", ""), None);
+        assert_eq!(at("TTTCAAC", "AA", ""), None);
+
+        // With an arm, only the arm-backed copy counts. `CCATT` reads `AATGG`
+        // on the plus strand, and the second `TGG` is a bare motif.
+        let two = "AATGGACTGGACCCATTA";
+        assert_eq!(at(two, "CCA", "TT"), Some((2, 5)));
+        // The arm overlapping the motif's tail, as in the tRNA construct.
+        assert_eq!(at(two, "CCA", "ATT"), Some((2, 5)));
+        // A motif too near the record's start to hold its arm.
+        assert_eq!(at("TGGACCCATTA", "CCA", "TT"), None);
     }
 
     #[test]
