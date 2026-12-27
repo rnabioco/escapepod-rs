@@ -10,6 +10,7 @@
 ### Added
 
 - **`ESCAPEPOD_GPU_MEM_LIMIT_MB`** caps each onnxruntime CUDA session's arena, so a large card can stand in for a small one when reproducing out-of-memory behaviour. Per session, not per process; it does not bound cuDNN workspaces or the lattice decode's own allocations. Nothing needs setting for normal use.
+- **`escapepod_signal::VERSION`** (#573), the crate's own version, so a consumer that links it statically (leech's `leech_core`) can record what it was built against instead of the version of the installed `escapepod` Python package.
 - **`cargo binstall` metadata for `escapepod-cli`.** `[package.metadata.binstall]` points at the Release's `escpod-v<version>-<target>.tar.gz` tarballs (binary at the archive root), so binstall downloads the prebuilt musl/macOS binary instead of compiling. The glibc GPU tarball is never picked by default. Takes effect for `cargo binstall --git https://github.com/rnabioco/escapepod-rs escapepod-cli`; by name (`cargo binstall escapepod-cli`) it needs the crate on crates.io, which none of the workspace crates are yet.
 
 ## 0.37.0 (2026-12-13)
