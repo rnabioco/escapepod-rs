@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **A centre-cropped signal window that starts before the read is no longer shifted left** (#571). When `signal_context` is wider than `signal_len` and the anchor sits near the read start, `chunk::place_window` copied the signal to index 0 of the chunk instead of to `-start`, so `signal` disagreed with the `signal_kmer` tensor (and with leech's `get_chunk`) by that many samples. Windows no wider than `signal_len`, and cropped windows that start inside the read, are unchanged.
 - **GPU demux no longer dies on a card smaller than 24 GB** (#557). Three changes, found by capping onnxruntime's arena on an A30 until it reproduced the report (`GPU encoder (worker 0): failed to run inference`). (1) The CRF encoder now sizes its starting batch from the device's memory (about 40% of VRAM over six score tensors per read, clamped to 64-1024 rows), where it was a fixed 1024-row budget tuned on 24 GB; a 24 GB card is unchanged at 512 rows per worker. (2) A batch that runs out of device memory now lowers the encoder's batch size for the rest of the run, where it used to halve that one batch and start the next at the original size, failing once per batch for the whole run. (3) `is_oom` now recognises the arena's other wording, `Available memory of N is smaller than requested bytes of M`, which is what it says at a `gpu_mem_limit`; unrecognised, it skipped halve-and-retry entirely. Calls are byte-identical to an uncapped run at 8, 4, 3 and 2 GB.
 
 ### Added

@@ -963,36 +963,29 @@ pub fn placed_window(start: i64, end: i64, len: usize) -> (i64, i64) {
 /// Copy one per-sample channel's window into `dst`, zero elsewhere.
 ///
 /// `dst` is `spec.signal_len` long. When the requested window is no wider than
-/// that it is placed at its own left edge (so a window that underflows the
-/// signal keeps its alignment and pads on the left); when it is wider it is
+/// that it is placed at its own left edge; when it is wider it is
 /// centre-cropped down to `signal_len` — see [`placed_window`] for the crop.
+/// Either way sample `k` lands at `k - start` of the *placed* window, so one
+/// that underflows the signal keeps its alignment and pads on the left. A
+/// cropped window can underflow too, and used to be copied to index 0 there
+/// (rnabioco/escapepod-rs#571).
 fn place_window(src: &[f32], start: i64, end: i64, len: usize, dst: &mut [f32]) {
     dst.fill(0.0);
     if len == 0 {
         return;
     }
-    let requested = (end - start).max(0) as usize;
     let (start, end) = placed_window(start, end, len);
-    if requested <= len {
-        let lo = start.max(0);
-        let hi = end.min(src.len() as i64);
-        if hi <= lo {
-            return;
-        }
-        let off = (lo - start) as usize;
-        if off >= len {
-            return;
-        }
-        let n = ((hi - lo) as usize).min(len - off);
-        dst[off..off + n].copy_from_slice(&src[lo as usize..lo as usize + n]);
-    } else {
-        let lo = start.max(0) as usize;
-        let hi = (lo + len).min(src.len());
-        if hi <= lo {
-            return;
-        }
-        dst[..hi - lo].copy_from_slice(&src[lo..hi]);
+    let lo = start.max(0);
+    let hi = end.min(src.len() as i64);
+    if hi <= lo {
+        return;
     }
+    let off = (lo - start) as usize;
+    if off >= len {
+        return;
+    }
+    let n = ((hi - lo) as usize).min(len - off);
+    dst[off..off + n].copy_from_slice(&src[lo as usize..lo as usize + n]);
 }
 
 /// Cut one chunk around `base_index`.
@@ -1466,6 +1459,54 @@ mod tests {
         assert_eq!(
             &c.sequence[row * spec.signal_len..(row + 1) * spec.signal_len],
             &[0.0, 0.0, 0.0, 1.0, 0.0]
+        );
+    }
+
+    /// rnabioco/escapepod-rs#571: a centre-cropped window can still start
+    /// before the signal does. Sample `k` lands at `k - start` there exactly as
+    /// it does in the pad branch; copying `src[0..]` to `dst[0..]` instead
+    /// slides the signal left by `-start`.
+    #[test]
+    fn a_cropped_window_that_underflows_the_signal_keeps_its_alignment() {
+        // 1-based values, so a real sample is never mistaken for padding.
+        let src: Vec<f32> = (1..=10).map(|v| v as f32).collect();
+        let len = 6;
+        for (start, end) in [(-3, 5), (-8, 4), (-3, 20), (-20, 2), (2, 12), (7, 19)] {
+            let (placed, placed_end) = placed_window(start, end, len);
+            assert!(end - start > len as i64, "[{start}, {end}) must crop");
+            assert_eq!(placed_end - placed, len as i64);
+            let want: Vec<f32> = (placed..placed_end)
+                .map(|k| {
+                    usize::try_from(k)
+                        .ok()
+                        .and_then(|k| src.get(k).copied())
+                        .unwrap_or(0.0)
+                })
+                .collect();
+            let mut dst = vec![f32::NAN; len];
+            place_window(&src, start, end, len, &mut dst);
+            assert_eq!(dst, want, "[{start}, {end}) placed at {placed}");
+        }
+    }
+
+    /// The same defect seen from `cut_chunk`: `signal` and the `signal_kmer`
+    /// tensor must agree about where a base sits (#571).
+    #[test]
+    fn signal_kmer_sequence_matches_a_cropped_window_that_underflows() {
+        let r = read();
+        let ctx = KmerContext::new(1, 1);
+        // Base 1 ('C') spans samples [2, 5). The requested window [-3, 5) is
+        // two samples wider than signal_len=6, so it is cropped to [-2, 4).
+        let spec = signal_kmer_spec((5, 3), 6, ctx);
+        let rows = read_rows(&r, &spec);
+        let c = cut_chunk(&r, &rows, &spec, 1).unwrap();
+
+        // Samples 0..4 at indices 2..6, after two padding zeros.
+        assert_eq!(c.signal, vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
+        let row = 4 * ctx.before + 1;
+        assert_eq!(
+            &c.sequence[row * spec.signal_len..(row + 1) * spec.signal_len],
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0]
         );
     }
 
