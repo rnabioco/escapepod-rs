@@ -2,21 +2,71 @@
 
 ## Unreleased
 
+## 0.38.0 (2026-12-27)
+
 ### Fixed
 
 - **A centre-cropped signal window that starts before the read is no longer shifted left** (#571). When `signal_context` is wider than `signal_len` and the anchor sits near the read start, `chunk::place_window` copied the signal to index 0 of the chunk instead of to `-start`, so `signal` disagreed with the `signal_kmer` tensor (and with leech's `get_chunk`) by that many samples. Windows no wider than `signal_len`, and cropped windows that start inside the read, are unchanged.
 - **GPU demux no longer dies on a card smaller than 24 GB** (#557). Three changes, found by capping onnxruntime's arena on an A30 until it reproduced the report (`GPU encoder (worker 0): failed to run inference`). (1) The CRF encoder now sizes its starting batch from the device's memory (about 40% of VRAM over six score tensors per read, clamped to 64-1024 rows), where it was a fixed 1024-row budget tuned on 24 GB; a 24 GB card is unchanged at 512 rows per worker. (2) A batch that runs out of device memory now lowers the encoder's batch size for the rest of the run, where it used to halve that one batch and start the next at the original size, failing once per batch for the whole run. (3) `is_oom` now recognises the arena's other wording, `Available memory of N is smaller than requested bytes of M`, which is what it says at a `gpu_mem_limit`; unrecognised, it skipped halve-and-retry entirely. Calls are byte-identical to an uncapped run at 8, 4, 3 and 2 GB.
 - **Minus-strand reads are anchored on the minus strand's own motif** (#570). Under `strand_policy: "both"` the windowed scan took the base opposite the plus-strand anchor, where leech searches the oriented reference slice: one base off for `CG` at offset 0, and an unrelated base for a motif that is not its own reverse complement. The geometry now records the minus-strand copy (`RefGeometry::minus_motif`, same common-arm and uniqueness rules), and a reverse-strand read whose alignment does not contain it is skipped as unanchored. Forward-strand reads and forward-only bundles are unchanged.
+- **GPU demux completes on a 12 GB card at its default settings** (#557).
+  Sizing the batch from VRAM was not enough on its own: on an RTX 3080 Ti a
+  4.35M-read flow cell still ran out of memory a few minutes in, and each OOM
+  halved the batch until the encoder was sending 16 reads per call. The batch was
+  not what filled the card. onnxruntime's arenas never return memory, and the
+  lattice decode allocated its buffers per batch from whatever they had left.
+  Now (1) an OOM first makes the session release its unused arena memory and
+  retries the same batch, and only a batch that still fails is halved; (2) the
+  lattice decode reserves its buffers at start-up and reuses them; (3) the
+  boundary CNN recovers the same way and recognises the same OOM wordings as the
+  encoder. Batch sizes are unchanged.
 
 ### Added
 
 - **`ESCAPEPOD_GPU_MEM_LIMIT_MB`** caps each onnxruntime CUDA session's arena, so a large card can stand in for a small one when reproducing out-of-memory behaviour. Per session, not per process; it does not bound cuDNN workspaces or the lattice decode's own allocations. Nothing needs setting for normal use.
 - **`escapepod_signal::VERSION`** (#573), the crate's own version, so a consumer that links it statically (leech's `leech_core`) can record what it was built against instead of the version of the installed `escapepod` Python package.
 - **`cargo binstall` metadata for `escapepod-cli`.** `[package.metadata.binstall]` points at the Release's `escpod-v<version>-<target>.tar.gz` tarballs (binary at the archive root), so binstall downloads the prebuilt musl/macOS binary instead of compiling. The glibc GPU tarball is never picked by default. Takes effect for `cargo binstall --git https://github.com/rnabioco/escapepod-rs escapepod-cli`; by name (`cargo binstall escapepod-cli`) it needs the crate on crates.io, which none of the workspace crates are yet.
+- **`Reader::get_signal_into` decodes a read into a buffer the caller keeps.**
+  Same samples as `get_signal`, but `out` is cleared and refilled instead of a
+  fresh `Vec` being returned, and once `out` has the capacity the call makes no
+  heap allocation at all (asserted with a counting allocator): rows are sliced
+  from the mmap one at a time and SVB16 writes straight into the buffer, where
+  `get_signal` allocated a chunk list, one `Vec` per chunk and the result.
+  `SignalExtractor::get_signal_into`, `compression::decompress_signal_prefix_into`
+  and `svb16::decode_split_into` are the same thing one layer down each.
+- **`Dataset::batches(ids)` walks a dataset's reads in ascending file order.**
+  Yields `DatasetBatch { file_index, batch_index, reader, batch, .. }` lazily;
+  with `Some(&HashSet<Uuid>)` only batches holding a wanted read come back,
+  with the matching rows. The filter never builds a read-id index: a file with
+  a `.p5s` sidecar (or an already-resident index) is planned from it, any other
+  is filtered batch by batch as it is walked, so there is no whole-column scan
+  ahead of the first read as `reads_by_ids` and `owning_reader` pay.
+- **`Reader` and `Dataset` are asserted `Send + Sync` at compile time**; it was
+  true only by auto trait until now.
+- **`decode_bench` example**: decode-only reads/s and samples/s for one POD5,
+  first pass and warm passes, at a chosen thread count. First numbers are in
+  `benchmarks/README.md`.
+- **`Reader::release_signal_rows` keeps a single pass over a large file from
+  filling the resident set.** The reader maps the whole file and nothing
+  behind the read position is ever dropped (`MADV_SEQUENTIAL` only widens
+  readahead), so a front-to-back pass left the file's size in `RssFile`: 1.0
+  to 2.5 GiB over a 1.7 GB file, past 8 GiB for one of about 5 GB. Calling it
+  with a read's `signal_rows` after decoding applies `MADV_DONTNEED` to the
+  pages holding them. Only this process's page tables are affected; the page
+  cache and every borrowed byte stay valid, and a row read again just
+  re-faults. Nothing calls it for you, so existing callers behave as before.
+  Asserted by reading `RssFile` against an unreleased control.
 
 ### Changed
 
+- **Breaking (Rust API): `escapepod_classify::RefGeometry` has a new public field, `minus_motif`** (#570). Code that builds the struct with a literal, or destructures it without `..`, no longer compiles.
 - **`escpod classify` refuses a windowed bundle whose corpus used geometry it cannot reproduce** (#569). A carried `waveform_model.preprocessing.prepare_config` with a non-null `signal_context_bases` (base-defined signal window) or `mask_seq_side` (sequence blanked on one side of the anchor) is now an error at load naming the key. Such a bundle used to load and score every read on fixed-sample windows and an unmasked sequence, with every tensor the right shape. Bundles where the keys are null or absent load as before.
+- **`classify`, `demux` and `convert` release mapped POD5 pages behind a
+  forward pass.** Each now calls `Reader::release_signal_rows` once a read's
+  (or an Arrow batch's) signal has been decoded or copied out, so resident
+  memory (`RssFile`) tracks the working set instead of growing to the file's
+  size. Advice only: calls and output are unchanged. Throughput is not yet
+  measured.
 
 ## 0.37.0 (2026-12-13)
 
