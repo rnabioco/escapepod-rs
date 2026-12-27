@@ -234,10 +234,21 @@ fn scan_record(
     // motif's own origin, which is *not* where the common arm begins — the
     // arm is what makes the motif unique, and a model is free to anchor
     // earlier inside it (this one does, at +2 against the arm's +3).
-    let anchor_ref = g.motif_start + motif_offset;
-    if anchor_ref < ref_start || anchor_ref >= ref_end {
+    //
+    // A minus-strand read is anchored on the minus strand's *own* motif, since
+    // the training corpus searches the oriented slice. The base opposite the
+    // plus-strand anchor is a different one (#570). That search only sees the
+    // aligned slice, so the whole motif has to be inside it.
+    let anchor_ref = if reverse {
+        g.minus_motif
+            .filter(|&(lo, hi)| lo >= ref_start && hi <= ref_end)
+            .and_then(|(_, hi)| (hi - 1).checked_sub(motif_offset))
+    } else {
+        Some(g.motif_start + motif_offset)
+    };
+    let Some(anchor_ref) = anchor_ref.filter(|a| (ref_start..ref_end).contains(a)) else {
         return Err(SkipReason::Unanchored);
-    }
+    };
 
     let Some((stride, moves, ns, ts)) = move_table(record) else {
         return Err(SkipReason::NoTags);
@@ -265,8 +276,8 @@ fn scan_record(
 
     // Orient *after* the reference is resolved reference-forward, and before
     // anything reads a sequence. `mv`/`ts`/`ns` and the signal never turn.
-    // The anchor was found in forward reference coordinates (the motif search
-    // is on the FASTA), so its oriented index is counted from the other end.
+    // The anchor is in forward reference coordinates on either strand, so its
+    // oriented index is counted from the other end.
     let (cigar, ref_seq, base_index) = if reverse {
         let o = escapepod_signal::orientation::orient_alignment(&query, &cigar, &ref_seq, true);
         (o.cigar, o.reference, (ref_end - 1 - anchor_ref) as i64)
@@ -327,7 +338,9 @@ pub fn scan_bam(
 
 /// [`scan_bam`] with the bundle's strand policy: under
 /// [`StrandPolicy::Both`] reverse-strand records are oriented into read order
-/// instead of skipped.
+/// instead of skipped, and anchored on the minus strand's own copy of the motif
+/// ([`RefGeometry::minus_motif`]). One with no such motif in its alignment is
+/// [`SkipReason::Unanchored`].
 pub fn scan_bam_with(
     bam_path: &std::path::Path,
     geometry: &HashMap<String, RefGeometry>,
@@ -1141,9 +1154,12 @@ mod tests {
     use noodles_sam::alignment::record_buf::data::field::{Value, value::Array};
     use noodles_sam::alignment::record_buf::{Cigar, Data, Sequence};
 
+    /// A 6 nt motif at `motif_start`, with the minus strand's copy placed so
+    /// that offset +2 names the same base pair on both strands.
     fn geom(motif_start: usize) -> HashMap<String, RefGeometry> {
         let g = RefGeometry {
             motif_start,
+            minus_motif: Some((motif_start - 1, motif_start + 5)),
             junction: 0,
             cca_a: 0,
             divergent: 0,
@@ -1218,5 +1234,103 @@ mod tests {
         assert_eq!(got.moves, vec![1, 0, 1, 0, 1]);
         // Forward span is kept.
         assert_eq!((got.ref_start, got.ref_end), (20, 30));
+    }
+
+    // ---- the anchor on a minus-strand read (#570) -----------------------
+
+    /// Scan one perfectly matching record over `reference[start..end]`, with
+    /// the geometry read from a FASTA the way a real run reads it.
+    fn scan_perfect(
+        reference: &str,
+        (start, end): (usize, usize),
+        motif: &str,
+        motif_offset: usize,
+        flags: Flags,
+    ) -> std::result::Result<WaveformRead, SkipReason> {
+        use std::io::Write;
+        let mut fa = tempfile::NamedTempFile::new().unwrap();
+        write!(fa, ">r\n{reference}\n").unwrap();
+        let geometry = crate::junction_positions(fa.path(), motif, motif_offset, "").unwrap();
+
+        let mut r = record(flags);
+        *r.alignment_start_mut() = noodles_core::Position::new(start + 1);
+        *r.cigar_mut() = Cigar::from(vec![noodles_sam::alignment::record::cigar::Op::new(
+            Kind::Match,
+            end - start,
+        )]);
+        *r.sequence_mut() = Sequence::from(reference.as_bytes()[start..end].to_vec());
+        r.data_mut().insert(
+            Tag::new(b'M', b'D'),
+            Value::String((end - start).to_string().into()),
+        );
+        scan_record(&r, "r", &geometry, motif_offset, 0, StrandPolicy::Both)
+    }
+
+    /// leech searches the motif on the *oriented* slice, so a minus-strand read
+    /// of the palindrome `CG` is anchored on the minus strand's own C. That is
+    /// opposite the plus strand's G, one base from the plus strand's C.
+    ///
+    /// The indices are leech's: `find_focus_bases` with the
+    /// `BasecalledMotifSearcher` its predict path uses under `--strand both`,
+    /// run on this same alignment.
+    #[test]
+    fn a_minus_strand_read_is_anchored_where_leech_anchors_it() {
+        const REF: &str = "TTAGACATCGATTGCAATGT"; // one CG, at 8
+        for (offset, leech, base) in [(0, 7, b'C'), (1, 8, b'G')] {
+            let got = scan_perfect(REF, (3, 17), "CG", offset, Flags::REVERSE_COMPLEMENTED)
+                .expect("the motif is inside the alignment");
+            assert_eq!(got.ref_seq, b"TTGCAATCGATGTC");
+            assert_eq!(got.base_index, leech, "offset {offset}");
+            assert_eq!(got.ref_seq[got.base_index as usize], base);
+        }
+
+        // Forward reads are where they always were.
+        for (offset, want) in [(0, 5), (1, 6)] {
+            let got = scan_perfect(REF, (3, 17), "CG", offset, Flags::empty()).unwrap();
+            assert_eq!(got.base_index, want);
+        }
+    }
+
+    /// A motif that is not its own reverse complement sits somewhere else
+    /// entirely on the minus strand, not opposite the plus-strand copy.
+    #[test]
+    fn a_minus_strand_anchor_is_not_opposite_a_plus_strand_motif() {
+        // CCAGGC at 14; its reverse complement, GCCTGG, at 4.
+        let reference = "AAGTGCCTGGTTATCCAGGCATAA";
+        let got =
+            scan_perfect(reference, (2, 22), "CCAGGC", 2, Flags::REVERSE_COMPLEMENTED).unwrap();
+        assert_eq!(got.base_index, 14); // leech's
+        assert_eq!(&got.ref_seq[12..18], b"CCAGGC");
+    }
+
+    /// Where leech finds no focus base there is no call to make.
+    #[test]
+    fn a_minus_strand_read_without_the_motif_is_unanchored() {
+        // CCAGGC on the plus strand only.
+        let err = scan_perfect(
+            "AAGTTATCCAGGCATAA",
+            (2, 15),
+            "CCAGGC",
+            2,
+            Flags::REVERSE_COMPLEMENTED,
+        )
+        .unwrap_err();
+        assert_eq!(err, SkipReason::Unanchored);
+
+        // The alignment covers one base of the CG: leech searches the aligned
+        // slice, so half a motif is no motif.
+        for span in [(9, 17), (3, 9)] {
+            for offset in [0, 1] {
+                let err = scan_perfect(
+                    "TTAGACATCGATTGCAATGT",
+                    span,
+                    "CG",
+                    offset,
+                    Flags::REVERSE_COMPLEMENTED,
+                )
+                .unwrap_err();
+                assert_eq!(err, SkipReason::Unanchored, "{span:?} +{offset}");
+            }
+        }
     }
 }
