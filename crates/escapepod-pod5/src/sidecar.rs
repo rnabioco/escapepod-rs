@@ -1915,6 +1915,7 @@ pub fn read_collection_file(p5s_path: impl AsRef<Path>) -> Result<Option<Collect
             .column(read_id_idx)
             .as_any()
             .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .filter(|a| a.value_length() == 16)
             .ok_or_else(|| {
                 Error::Parse(".p5s read_id column is not FixedSizeBinary(16)".to_string())
             })?;
@@ -2167,6 +2168,7 @@ pub fn read_sidecar_entries(
             .column(read_id_idx)
             .as_any()
             .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .filter(|a| a.value_length() == 16)
             .ok_or_else(|| {
                 Error::Parse(".p5s read_id column is not FixedSizeBinary(16)".to_string())
             })?;

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A damaged POD5 footer is an error instead of a panic.** A bad footer length, vtable offset, field offset or table count could panic `Reader::open` (which aborts a release build) or request a huge allocation. A table that lies outside the file is now rejected at open.
+- **A `.p5s` with a `read_id` column of the wrong width is an error instead of a panic**, in the collection reader and in `read_sidecar_entries`.
+- **`escpod --help` describes `classify` correctly.** Leftover doc comments gave `classify`, and `resquiggle` in experimental builds, another command's description.
+- **`-v` shows debug lines from `escapepod-slow5`**, including `convert`'s stage timings.
+
 ## 0.38.0 (2026-12-27)
 
 ### Fixed

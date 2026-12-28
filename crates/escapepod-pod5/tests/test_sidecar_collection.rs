@@ -11,13 +11,21 @@ mod common;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use arrow::array::{
+    Array, ArrayRef, DictionaryArray, FixedSizeBinaryArray, Int32Array, RecordBatch,
+};
+use arrow::datatypes::{Int32Type, Schema};
+use arrow::ipc::reader::FileReader;
+use arrow::ipc::writer::FileWriter;
 
 use escapepod_pod5::operations::{
     ColumnValues, ColumnWrite, read_annotation, read_columns, read_score, write_collection_columns,
 };
 use escapepod_pod5::sidecar::{
-    P5S_VERSION_COLLECTION, collection_sidecar_path, read_collection_file, read_sidecar_file,
-    sidecar_path,
+    P5S_VERSION_COLLECTION, collection_sidecar_path, read_collection_file, read_sidecar_entries,
+    read_sidecar_file, sidecar_path,
 };
 use escapepod_pod5::{Reader, Uuid};
 use tempfile::TempDir;
@@ -356,4 +364,79 @@ fn a_collection_never_answers_for_a_pod5_it_does_not_cover() {
                 .is_none()
         );
     }
+}
+
+/// Rewrite a sidecar with one column of its single batch replaced.
+fn tamper(p5s: &std::path::Path, column: &str, replace: impl Fn(&ArrayRef) -> ArrayRef) {
+    let reader = FileReader::try_new(std::fs::File::open(p5s).unwrap(), None).unwrap();
+    let schema = reader.schema();
+    let batches: Vec<RecordBatch> = reader.map(Result::unwrap).collect();
+    let index = schema.index_of(column).unwrap();
+    let mut fields: Vec<_> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    let columns: Vec<ArrayRef> = {
+        let mut columns = batches[0].columns().to_vec();
+        columns[index] = replace(&columns[index]);
+        fields[index] = fields[index]
+            .clone()
+            .with_data_type(columns[index].data_type().clone());
+        columns
+    };
+    let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+    let mut writer = FileWriter::try_new(std::fs::File::create(p5s).unwrap(), &schema).unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+}
+
+fn written_collection() -> (TempDir, PathBuf) {
+    let (tmp, dir, ids) = fixture_dir();
+    let p5s = collection_sidecar_path(&dir);
+    write_collection_columns(&p5s, &members(&dir), &columns(&ids), false).unwrap();
+    (tmp, p5s)
+}
+
+/// `arrow-ipc` validates keys as it reads; this holds it to that, since the
+/// collection reader indexes with them unchecked.
+#[test]
+fn an_out_of_range_dictionary_key_is_an_error() {
+    for bad_key in [1_000_000, -1] {
+        let (_tmp, p5s) = written_collection();
+        tamper(&p5s, "barcode", |column| {
+            let dict = column
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int32Type>>()
+                .unwrap();
+            let keys = Int32Array::from(vec![bad_key; dict.len()]);
+            // SAFETY: deliberately invalid, to stand in for a damaged file.
+            // It is only serialized here, never indexed.
+            Arc::new(unsafe {
+                DictionaryArray::<Int32Type>::new_unchecked(keys, dict.values().clone())
+            })
+        });
+        assert!(read_collection_file(&p5s).is_err(), "key {bad_key}");
+    }
+}
+
+#[test]
+fn a_read_id_column_of_the_wrong_width_is_an_error() {
+    let (_tmp, p5s) = written_collection();
+    tamper(&p5s, "read_id", |column| {
+        let short = (0..column.len()).map(|i| [i as u8; 8]);
+        Arc::new(FixedSizeBinaryArray::try_from_iter(short).unwrap())
+    });
+    assert!(read_collection_file(&p5s).is_err());
+}
+
+#[test]
+fn a_wrong_width_read_id_is_an_error_for_the_entry_reader() {
+    let (_tmp, dir, ids) = fixture_dir();
+    let member = members(&dir).into_iter().next().unwrap();
+    escapepod_pod5::operations::write_columns(&member, &columns(&ids), false).unwrap();
+    let identity = Reader::open(&member).unwrap().sidecar_identity().unwrap();
+    let p5s = sidecar_path(&member);
+    tamper(&p5s, "read_id", |column| {
+        let short = (0..column.len()).map(|i| [i as u8; 8]);
+        Arc::new(FixedSizeBinaryArray::try_from_iter(short).unwrap())
+    });
+    assert!(read_sidecar_entries(&p5s, &identity).is_err());
 }
