@@ -447,8 +447,6 @@ POD5 per stage; prefer the fused form unless you want the intermediate files.
 ")]
     Demux(commands::demux::DemuxArgs),
 
-    /// Barcode demultiplexing workflow (rebuild with `--features demux` to enable)
-
     /// Classify reads against a model bundle (tRNA charging) from POD5 +
     /// aligned BAM
     #[command(after_help = "\
@@ -468,8 +466,6 @@ configurable by flag, because a caller computing the features differently gets
 a wrong answer rather than an error.
 ")]
     Classify(commands::classify::ClassifyArgs),
-
-    /// Classify reads against a model bundle (rebuild with `--features classify` to enable)
 
     /// Refine signal-to-base mapping using banded DP (experimental; requires `--features experimental`)
     #[cfg(feature = "experimental")]
@@ -707,7 +703,8 @@ fn main() -> anyhow::Result<()> {
     } else {
         format!(
             "warn,escpod={level},escapepod_cli={level},escapepod_demux={level},\
-             escapepod_signal={level},escapepod_pod5={level},escapepod_classify={level}"
+             escapepod_signal={level},escapepod_pod5={level},escapepod_classify={level},\
+             escapepod_slow5={level}"
         )
     };
     tracing_subscriber::fmt()

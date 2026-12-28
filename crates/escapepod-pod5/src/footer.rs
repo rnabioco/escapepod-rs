@@ -128,11 +128,16 @@ pub fn parse_footer(data: &[u8]) -> Result<Footer> {
     // Read footer length (before section marker and signature)
     let footer_len_offset = file_len - 8 - SECTION_MARKER_LENGTH - 8;
     let mut cursor = Cursor::new(&data[footer_len_offset..footer_len_offset + 8]);
-    let footer_len = cursor.read_i64::<LittleEndian>()? as usize;
+    let footer_len = cursor.read_i64::<LittleEndian>()?;
 
-    // Calculate footer start (after FOOTER magic)
-    let footer_data_start = footer_len_offset - footer_len;
-    let magic_start = footer_data_start - 8;
+    // Calculate footer start (after FOOTER magic). The length comes from the
+    // file, so it may be negative or longer than what precedes it.
+    let bad_length = || Error::InvalidFooter(format!("Invalid footer length {footer_len}"));
+    let footer_len = usize::try_from(footer_len).map_err(|_| bad_length())?;
+    let footer_data_start = footer_len_offset
+        .checked_sub(footer_len)
+        .ok_or_else(bad_length)?;
+    let magic_start = footer_data_start.checked_sub(8).ok_or_else(bad_length)?;
 
     // Verify FOOTER magic
     if data[magic_start..magic_start + 8] != FOOTER_MAGIC {
@@ -141,7 +146,28 @@ pub fn parse_footer(data: &[u8]) -> Result<Footer> {
 
     // Parse FlatBuffer footer
     let footer_bytes = &data[footer_data_start..footer_data_start + footer_len];
-    parse_flatbuffer_footer(footer_bytes)
+    let footer = parse_flatbuffer_footer(footer_bytes)?;
+
+    // Readers slice the file with these, so hold them to it once, here.
+    for file in &footer.contents {
+        let end = file.offset.checked_add(file.length);
+        if file.offset < 0 || file.length < 0 || end.is_none_or(|end| end as u64 > file_len as u64)
+        {
+            return Err(Error::InvalidFooter(format!(
+                "{:?} (offset {}, length {}) lies outside the {file_len}-byte file",
+                file.content_type, file.offset, file.length
+            )));
+        }
+    }
+    Ok(footer)
+}
+
+/// The `N` bytes at `at`, or an error if the footer ends first.
+fn bytes_at<const N: usize>(data: &[u8], at: usize) -> Result<[u8; N]> {
+    data.get(at..)
+        .and_then(|rest| rest.first_chunk::<N>())
+        .copied()
+        .ok_or_else(|| Error::InvalidFooter(format!("Footer read out of bounds at {at}")))
 }
 
 /// Parse the FlatBuffer-encoded footer data.
@@ -176,7 +202,7 @@ fn parse_flatbuffer_footer(data: &[u8]) -> Result<Footer> {
         table_start.checked_sub(vtable_soffset as usize)
     } else {
         // Negative soffset means vtable is AFTER the table (unusual but valid)
-        table_start.checked_add((-vtable_soffset) as usize)
+        table_start.checked_add(vtable_soffset.unsigned_abs() as usize)
     };
 
     let vtable_start =
@@ -191,7 +217,7 @@ fn parse_flatbuffer_footer(data: &[u8]) -> Result<Footer> {
     let _table_size = u16::from_le_bytes([data[vtable_start + 2], data[vtable_start + 3]]);
 
     // Helper to read field offset from vtable
-    let read_field_offset = |field_idx: usize| -> Option<usize> {
+    let read_field_offset = |field_idx: usize| -> Result<Option<usize>> {
         read_vtable_field_offset(data, vtable_start, vtable_size, table_start, field_idx)
     };
 
@@ -230,23 +256,23 @@ fn parse_flatbuffer_footer(data: &[u8]) -> Result<Footer> {
     };
 
     // Read fields: file_identifier (0), software (1), pod5_version (2), contents (3)
-    let file_identifier = read_field_offset(0)
+    let file_identifier = read_field_offset(0)?
         .map(read_string)
         .transpose()?
         .unwrap_or_default();
 
-    let software = read_field_offset(1)
+    let software = read_field_offset(1)?
         .map(read_string)
         .transpose()?
         .unwrap_or_default();
 
-    let pod5_version = read_field_offset(2)
+    let pod5_version = read_field_offset(2)?
         .map(read_string)
         .transpose()?
         .unwrap_or_else(|| "1.0.0".to_string());
 
     // Read contents vector
-    let contents = if let Some(contents_offset) = read_field_offset(3) {
+    let contents = if let Some(contents_offset) = read_field_offset(3)? {
         parse_embedded_files_vector(data, contents_offset)?
     } else {
         Vec::new()
@@ -288,6 +314,14 @@ fn parse_embedded_files_vector(data: &[u8], offset: usize) -> Result<Vec<Embedde
         data[vec_offset + 3],
     ]) as usize;
 
+    // Each entry takes four bytes, so a count the data cannot hold is corrupt
+    // and must not size an allocation.
+    if vec_len > (data.len() - vec_offset - 4) / 4 {
+        return Err(Error::InvalidFooter(format!(
+            "Vector length {vec_len} exceeds the footer"
+        )));
+    }
+
     let mut files = Vec::with_capacity(vec_len);
     for i in 0..vec_len {
         let entry_offset_pos = vec_offset + 4 + i * 4;
@@ -320,18 +354,14 @@ fn read_vtable_field_offset(
     vtable_size: usize,
     table_start: usize,
     field_idx: usize,
-) -> Option<usize> {
+) -> Result<Option<usize>> {
     let vtable_entry_offset = vtable_start + 4 + field_idx * 2;
     if vtable_entry_offset + 2 > vtable_start + vtable_size {
-        return None;
+        return Ok(None);
     }
-    let offset =
-        u16::from_le_bytes([data[vtable_entry_offset], data[vtable_entry_offset + 1]]) as usize;
-    if offset == 0 {
-        None
-    } else {
-        Some(table_start + offset)
-    }
+    // An entry past the end of the footer is corruption, not an absent field.
+    let offset = u16::from_le_bytes(bytes_at(data, vtable_entry_offset)?) as usize;
+    Ok((offset != 0).then(|| table_start + offset))
 }
 
 /// Parse a single EmbeddedFile entry.
@@ -353,7 +383,7 @@ fn parse_embedded_file(data: &[u8], table_start: usize) -> Result<EmbeddedFile> 
     let vtable_start = if vtable_soffset >= 0 {
         table_start.checked_sub(vtable_soffset as usize)
     } else {
-        table_start.checked_add((-vtable_soffset) as usize)
+        table_start.checked_add(vtable_soffset.unsigned_abs() as usize)
     };
 
     let vtable_start = vtable_start
@@ -368,48 +398,28 @@ fn parse_embedded_file(data: &[u8], table_start: usize) -> Result<EmbeddedFile> 
     let vtable_size = u16::from_le_bytes([data[vtable_start], data[vtable_start + 1]]) as usize;
 
     // Helper to read field offset
-    let read_field_offset = |field_idx: usize| -> Option<usize> {
+    let read_field_offset = |field_idx: usize| -> Result<Option<usize>> {
         read_vtable_field_offset(data, vtable_start, vtable_size, table_start, field_idx)
     };
 
     // Read fields: offset (0), length (1), format (2), content_type (3)
-    let offset = read_field_offset(0)
-        .map(|o| {
-            i64::from_le_bytes([
-                data[o],
-                data[o + 1],
-                data[o + 2],
-                data[o + 3],
-                data[o + 4],
-                data[o + 5],
-                data[o + 6],
-                data[o + 7],
-            ])
-        })
-        .unwrap_or(0);
+    let read_i64 = |field_idx: usize| -> Result<i64> {
+        match read_field_offset(field_idx)? {
+            Some(at) => Ok(i64::from_le_bytes(bytes_at(data, at)?)),
+            None => Ok(0),
+        }
+    };
+    let read_i16 = |field_idx: usize| -> Result<i16> {
+        match read_field_offset(field_idx)? {
+            Some(at) => Ok(i16::from_le_bytes(bytes_at(data, at)?)),
+            None => Ok(0),
+        }
+    };
 
-    let length = read_field_offset(1)
-        .map(|o| {
-            i64::from_le_bytes([
-                data[o],
-                data[o + 1],
-                data[o + 2],
-                data[o + 3],
-                data[o + 4],
-                data[o + 5],
-                data[o + 6],
-                data[o + 7],
-            ])
-        })
-        .unwrap_or(0);
-
-    let format_val = read_field_offset(2)
-        .map(|o| i16::from_le_bytes([data[o], data[o + 1]]))
-        .unwrap_or(0);
-
-    let content_type_val = read_field_offset(3)
-        .map(|o| i16::from_le_bytes([data[o], data[o + 1]]))
-        .unwrap_or(0);
+    let offset = read_i64(0)?;
+    let length = read_i64(1)?;
+    let format_val = read_i16(2)?;
+    let content_type_val = read_i16(3)?;
 
     Ok(EmbeddedFile {
         offset,
