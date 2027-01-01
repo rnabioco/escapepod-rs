@@ -54,7 +54,7 @@ libc = { version = "0.2", optional = true }
 # The global allocator for the binary; see main.rs for the measurement. Its
 # own feature rather than part of `cli`, so a build without it exists to
 # measure against.
-mimalloc = { version = "0.1", optional = true }
+mimalloc = { version = "3.7", optional = true }
 # BAM file support
 noodles-bam = { version = "0.99", optional = true }
 noodles-bgzf = { version = "0.53", optional = true }
